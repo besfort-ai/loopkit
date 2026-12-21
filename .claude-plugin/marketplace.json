@@ -1,0 +1,13 @@
+{
+  "name": "besfort",
+  "owner": { "name": "Besfort" },
+  "description": "Marketplace for the loopkit build loop.",
+  "plugins": [
+    {
+      "name": "loopkit",
+      "source": "./plugins/loopkit",
+      "version": "0.4.0",
+      "description": "Cross-agent autonomous backlog-driven build loop with full, hybrid, and review modes."
+    }
+  ]
+}

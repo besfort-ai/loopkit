@@ -1,0 +1,179 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/besfort-ai/loopkit/main/loop.config.schema.json",
+  "title": "Loopkit Configuration",
+  "description": "Configuration for the loopkit autonomous build loop. Missing autonomy defaults to \"full\" for backward compatibility.",
+  "type": "object",
+  "required": ["test"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional JSON Schema reference."
+    },
+    "autonomy": {
+      "type": "string",
+      "enum": ["full", "hybrid", "review"],
+      "default": "full",
+      "description": "Loop autonomy mode: full (default, hands-off), hybrid (auto logic, pause on gates/risk/size), or review (human sign-off on visual/audio and gates, stop after 2 failures)."
+    },
+    "ui": {
+      "type": "boolean",
+      "default": false,
+      "description": "True when the repo has a UI to run and screenshot."
+    },
+    "test": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Test command used as the primary verification gate."
+    },
+    "build": {
+      "type": "string",
+      "default": "",
+      "description": "Optional build or typecheck command (empty string to skip)."
+    },
+    "run": {
+      "type": "string",
+      "description": "Command that starts the app for UI verification (used when ui is true)."
+    },
+    "url": {
+      "type": "string",
+      "description": "Local URL opened during UI verification (used when ui is true)."
+    },
+    "isolation": {
+      "type": "string",
+      "enum": ["worktree", "inplace"],
+      "default": "worktree",
+      "description": "Workspace strategy for maker passes."
+    },
+    "retries": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 5,
+      "default": 1,
+      "description": "Number of maker retry attempts with checker feedback before parking."
+    },
+    "stallThreshold": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 20,
+      "default": 3,
+      "description": "Consecutive failed passes that halt full/hybrid mode (review mode always halts at 2)."
+    },
+    "checkpoints": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional per-checkpoint overrides on top of the selected autonomy mode.",
+      "properties": {
+        "visual": { "type": "string", "enum": ["agent", "human"] },
+        "audio": { "type": "string", "enum": ["agent", "human"] },
+        "gate": { "type": "string", "enum": ["agent", "human"] },
+        "onFailure": { "type": "string", "enum": ["park", "stop"] },
+        "protectedPaths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Glob patterns that trigger human review escalation when modified."
+        },
+        "maxDiffLines": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "description": "Maximum changed lines (added + deleted) allowed before escalating to human review."
+        },
+        "confirmInit": {
+          "type": "boolean",
+          "description": "Whether loop-init asks the user to confirm detected commands."
+        }
+      }
+    },
+    "maker": { "$ref": "#/$defs/runner" },
+    "checker": { "$ref": "#/$defs/runner" },
+    "visualCheck": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tool": {
+          "type": "string",
+          "enum": ["playwright-mcp", "chrome-devtools-mcp", "playwright-cli", "none"],
+          "default": "playwright-mcp"
+        },
+        "failOnConsoleError": {
+          "type": "boolean",
+          "default": true
+        },
+        "screenshotDir": {
+          "type": "string",
+          "default": "docs/screenshots"
+        }
+      }
+    },
+    "log": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "markdown": {
+          "type": "string",
+          "default": "docs/loop-log.md"
+        },
+        "jsonl": {
+          "type": "string",
+          "default": "docs/loop-log.jsonl"
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "ui": { "const": true } },
+        "required": ["ui"]
+      },
+      "then": {
+        "required": ["run", "url"],
+        "properties": {
+          "run": { "type": "string", "minLength": 1 },
+          "url": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "runner": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "harness": {
+          "type": "string",
+          "enum": ["subagent", "claude", "codex", "gemini", "grok", "qwen", "custom"],
+          "default": "subagent"
+        },
+        "model": {
+          "type": "string",
+          "description": "Optional model identifier passed to the runner harness."
+        },
+        "command": {
+          "type": "string",
+          "description": "Command template required when harness is \"custom\" (receives prompt via stdin or {prompt_file})."
+        },
+        "maxTurns": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional turn cap for autonomous execution."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "harness": { "const": "custom" } },
+            "required": ["harness"]
+          },
+          "then": {
+            "required": ["command"],
+            "properties": {
+              "command": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

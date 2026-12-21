@@ -1,0 +1,11 @@
+{
+  "name": "loopkit",
+  "displayName": "Loopkit",
+  "version": "0.4.0",
+  "description": "A cross-agent autonomous build loop (Claude Code, Codex, Antigravity, Gemini CLI, Grok Build, Qwen Code). Supports full, hybrid, and review autonomy modes, isolated worktree maker passes, deterministic gate checks, and optional cross-vendor maker/checker routing.",
+  "author": { "name": "Besfort" },
+  "homepage": "https://github.com/besfort-ai/loopkit",
+  "repository": "https://github.com/besfort-ai/loopkit",
+  "license": "MIT",
+  "keywords": ["loop", "automation", "backlog", "agent", "autonomous"]
+}

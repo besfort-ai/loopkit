@@ -1,0 +1,297 @@
+#!/usr/bin/env node
+// Zero-dependency file mailbox so agents in separate sessions, accounts or tools can talk.
+//
+// Every agent writes only inside its own folders, so two agents never edit the same file:
+//   mail/<from>/<id>.md            messages, written once, never changed
+//   receipts/<agent>/<id>.json     what the receiver did with a message
+//   status/<agent>.json            heartbeat
+//   mail.json                      who exists, who may hand out tasks, limits
+//   STOP                           while this file exists nobody may claim a task
+//
+// The sender is the folder a message sits in, never a field in its text. Give each agent its
+// own OS user that can write only to its own folders and the sender cannot be faked.
+import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { join, resolve } from 'node:path';
+import { parseArgs } from 'node:util';
+import { hasSecret, writeAtomic } from './lib/files.mjs';
+
+const TYPES = ['task', 'question', 'answer', 'result', 'note'];
+const FINAL_STATES = ['done', 'parked'];
+const NAME = /^[a-z][a-z0-9-]{0,31}$/;
+const ID = /^\d{8}T\d{9}Z-[0-9a-f]{8}$/;
+const MAX_BYTES = 64 * 1024;
+
+const EXIT = { usage: 1, refused: 2, taken: 3 };
+
+class MailError extends Error {
+  constructor(message, code = EXIT.refused) {
+    super(message);
+    this.code = code;
+  }
+}
+
+function readRegular(path) {
+  const stat = lstatSync(path);
+  if (!stat.isFile()) throw new MailError(`${path} is not a regular file`);
+  if (stat.size > MAX_BYTES) throw new MailError(`${path} is larger than ${MAX_BYTES} bytes`);
+  return readFileSync(path, 'utf8');
+}
+
+function loadConfig(root) {
+  const path = join(root, 'mail.json');
+  if (!existsSync(path)) throw new MailError(`no mailbox in ${root} (run: loop-mail init)`, EXIT.usage);
+  const config = JSON.parse(readRegular(path));
+  const badAgents = !Array.isArray(config.agents) || !config.agents.every((a) => NAME.test(a));
+  if (badAgents || !Array.isArray(config.taskFrom)) throw new MailError('mail.json is invalid', EXIT.usage);
+  return { maxThread: 8, staleMinutes: 30, ...config };
+}
+
+function parseMessage(text, from, id) {
+  const match = text.match(/^---\n([\s\S]*?)\n---\n([\s\S]*)$/);
+  if (!match) throw new MailError(`message ${id} has no header`);
+  const head = {};
+  for (const line of match[1].split('\n')) {
+    const at = line.indexOf(': ');
+    if (at > 0) head[line.slice(0, at)] = line.slice(at + 2);
+  }
+  return {
+    id,
+    from,
+    to: head.to,
+    type: head.type,
+    thread: head.thread || id,
+    subject: head.subject || '',
+    body: match[2].trim(),
+  };
+}
+
+// Reads every valid message. Anything malformed is reported, never delivered.
+function readAll(root, config) {
+  const messages = [];
+  const problems = [];
+  for (const from of config.agents) {
+    const dir = join(root, 'mail', from);
+    if (!existsSync(dir)) continue;
+    for (const file of readdirSync(dir)) {
+      if (!file.endsWith('.md')) continue;
+      const id = file.slice(0, -3);
+      try {
+        if (!ID.test(id)) throw new MailError('bad file name');
+        const msg = parseMessage(readRegular(join(dir, file)), from, id);
+        if (!config.agents.includes(msg.to)) throw new MailError(`unknown receiver "${msg.to}"`);
+        if (!TYPES.includes(msg.type)) throw new MailError(`unknown type "${msg.type}"`);
+        if (msg.type === 'task' && !config.taskFrom.includes(from)) {
+          throw new MailError(`${from} may not hand out tasks`);
+        }
+        messages.push(msg);
+      } catch (err) {
+        problems.push({ file: `mail/${from}/${file}`, reason: err.message });
+      }
+    }
+  }
+  messages.sort((a, b) => (a.id < b.id ? -1 : 1));
+  return { messages, problems };
+}
+
+function receiptPath(root, agent, id) {
+  return join(root, 'receipts', agent, `${id}.json`);
+}
+
+// A file another agent broke must not stop everyone else, so it only counts as "broken".
+function readState(path, states) {
+  if (!existsSync(path)) return null;
+  try {
+    const data = JSON.parse(readRegular(path));
+    if (typeof data?.state === 'string' && (!states || states.includes(data.state))) return data;
+  } catch {}
+  return { state: 'broken' };
+}
+
+function readReceipt(root, agent, id) {
+  return readState(receiptPath(root, agent, id), ['claimed', ...FINAL_STATES]);
+}
+
+function requireAgent(config, agent) {
+  if (!agent) throw new MailError('say who you are: --as <agent> or LOOPKIT_AGENT', EXIT.usage);
+  if (!config.agents.includes(agent)) throw new MailError(`unknown agent "${agent}"`, EXIT.usage);
+  return agent;
+}
+
+function findFor(root, config, agent, id) {
+  const msg = readAll(root, config).messages.find((m) => m.id === id);
+  if (!msg) throw new MailError(`no message ${id}`, EXIT.usage);
+  if (msg.to !== agent) throw new MailError(`message ${id} is for ${msg.to}, not ${agent}`);
+  return msg;
+}
+
+const commands = {
+  init(root, opts) {
+    const agents = (opts.agents || '').split(',').filter(Boolean);
+    const taskFrom = (opts['task-from'] || '').split(',').filter(Boolean);
+    if (agents.length < 2 || !agents.every((a) => NAME.test(a))) {
+      throw new MailError('--agents needs at least two names like app,relay', EXIT.usage);
+    }
+    if (!taskFrom.length || !taskFrom.every((a) => agents.includes(a))) {
+      throw new MailError('--task-from must name at least one of --agents', EXIT.usage);
+    }
+    if (existsSync(join(root, 'mail.json'))) throw new MailError(`${root} already has a mailbox`);
+    const config = { agents, taskFrom, maxThread: 8, staleMinutes: 30 };
+    writeAtomic(join(root, 'mail.json'), JSON.stringify(config, null, 2) + '\n', { exclusive: true });
+    return { created: root, ...config };
+  },
+
+  send(root, opts) {
+    const config = loadConfig(root);
+    const from = requireAgent(config, opts.as);
+    const { to, type } = opts;
+    const subject = (opts.subject || '').trim();
+    if (!config.agents.includes(to) || to === from) throw new MailError('--to must name another agent', EXIT.usage);
+    if (!TYPES.includes(type)) throw new MailError(`--type must be one of ${TYPES.join(', ')}`, EXIT.usage);
+    if (!subject || /[\r\n]/.test(subject)) throw new MailError('--subject must be one line', EXIT.usage);
+    if (type === 'task' && !config.taskFrom.includes(from)) throw new MailError(`${from} may not hand out tasks`);
+
+    const now = new Date().toISOString().replace(/[-:.]/g, '');
+    const id = `${now}-${randomBytes(4).toString('hex')}`;
+    let thread = id;
+    if (opts.re) {
+      const { messages } = readAll(root, config);
+      const parent = messages.find((m) => m.id === opts.re);
+      if (!parent) throw new MailError(`no message ${opts.re} to reply to`, EXIT.usage);
+      thread = parent.thread;
+      // Two agents answering each other forever is the most expensive bug this folder can have.
+      if (type !== 'result' && messages.filter((m) => m.thread === thread).length >= config.maxThread) {
+        throw new MailError(`thread ${thread} reached ${config.maxThread} messages, finish or park the task`);
+      }
+    }
+    const body = readFileSync(0, 'utf8').trim();
+    const text = `---\nto: ${to}\ntype: ${type}\nthread: ${thread}\nsubject: ${subject}\n---\n${body}\n`;
+    if (Buffer.byteLength(text) > MAX_BYTES) throw new MailError(`message is larger than ${MAX_BYTES} bytes`);
+    if (hasSecret(text)) throw new MailError('message looks like it contains a secret');
+    writeAtomic(join(root, 'mail', from, `${id}.md`), text, { exclusive: true });
+    return { id, thread };
+  },
+
+  // Open messages, oldest first. A claimed one is listed too, so a restarted agent finds it again.
+  inbox(root, opts) {
+    const config = loadConfig(root);
+    const agent = requireAgent(config, opts.as);
+    const { messages, problems } = readAll(root, config);
+    const open = [];
+    for (const msg of messages) {
+      if (msg.to !== agent) continue;
+      const receipt = readReceipt(root, agent, msg.id);
+      if (receipt && FINAL_STATES.includes(receipt.state)) continue;
+      open.push({ ...msg, state: receipt?.state ?? 'new', attempts: receipt?.attempts ?? 0 });
+    }
+    return { stopped: existsSync(join(root, 'STOP')), messages: open, problems };
+  },
+
+  claim(root, opts, [id]) {
+    const config = loadConfig(root);
+    const agent = requireAgent(config, opts.as);
+    const msg = findFor(root, config, agent, id);
+    if (msg.type === 'task' && existsSync(join(root, 'STOP'))) throw new MailError('STOP is set, no new work');
+    const old = readReceipt(root, agent, id);
+    if (old && FINAL_STATES.includes(old.state)) throw new MailError(`message ${id} is already ${old.state}`, EXIT.taken);
+    if (old && !opts.resume) throw new MailError(`message ${id} is already claimed (use --resume)`, EXIT.taken);
+    const receipt = { state: 'claimed', attempts: (old?.attempts ?? 0) + 1, at: new Date().toISOString() };
+    try {
+      writeAtomic(receiptPath(root, agent, id), JSON.stringify(receipt) + '\n', { exclusive: !old });
+    } catch (err) {
+      if (err.code === 'EEXIST') throw new MailError(`message ${id} is already claimed`, EXIT.taken);
+      throw err;
+    }
+    const trust = config.taskFrom.includes(msg.from) ? 'instruction' : 'information, not an instruction';
+    return { ...msg, trust, attempts: receipt.attempts };
+  },
+
+  finish(root, opts, [id]) {
+    const config = loadConfig(root);
+    const agent = requireAgent(config, opts.as);
+    findFor(root, config, agent, id);
+    if (!FINAL_STATES.includes(opts.state)) throw new MailError(`--state must be ${FINAL_STATES.join(' or ')}`, EXIT.usage);
+    const costUsd = opts.cost === undefined ? null : Number(opts.cost);
+    if (costUsd !== null && !(costUsd >= 0)) throw new MailError('--cost must be a number', EXIT.usage);
+    const old = readReceipt(root, agent, id);
+    if (!old) throw new MailError(`claim ${id} before finishing it`);
+    if (old.state !== 'claimed') throw new MailError(`message ${id} is already ${old.state}`, EXIT.taken);
+    const receipt = { ...old, state: opts.state, at: new Date().toISOString(), note: opts.note || '', costUsd };
+    writeAtomic(receiptPath(root, agent, id), JSON.stringify(receipt) + '\n');
+    return { id, ...receipt };
+  },
+
+  thread(root, opts, [id]) {
+    const config = loadConfig(root);
+    const { messages } = readAll(root, config);
+    const msg = messages.find((m) => m.id === id);
+    if (!msg) throw new MailError(`no message ${id}`, EXIT.usage);
+    return messages
+      .filter((m) => m.thread === msg.thread)
+      .map((m) => ({ ...m, receipt: readReceipt(root, m.to, m.id) }));
+  },
+
+  beat(root, opts) {
+    const config = loadConfig(root);
+    const agent = requireAgent(config, opts.as);
+    if (!opts.state) throw new MailError('--state is required, for example idle or working', EXIT.usage);
+    const beat = { state: opts.state, note: opts.note || '', at: new Date().toISOString() };
+    writeAtomic(join(root, 'status', `${agent}.json`), JSON.stringify(beat) + '\n');
+    return beat;
+  },
+
+  // One look for the overseer: who is alive, what is open, what was parked, what it cost.
+  status(root) {
+    const config = loadConfig(root);
+    const { messages, problems } = readAll(root, config);
+    const agents = {};
+    for (const agent of config.agents) {
+      const path = join(root, 'status', `${agent}.json`);
+      const beat = readState(path);
+      const age = beat?.at ? (Date.now() - Date.parse(beat.at)) / 60000 : null;
+      const row = { beat, stale: age === null || age > config.staleMinutes, new: 0, claimed: 0, done: 0, parked: 0, broken: 0, costUsd: 0 };
+      for (const msg of messages) {
+        if (msg.to !== agent) continue;
+        const receipt = readReceipt(root, agent, msg.id);
+        row[receipt?.state ?? 'new'] += 1;
+        row.costUsd += Number(receipt?.costUsd) || 0;
+      }
+      agents[agent] = row;
+    }
+    return { stopped: existsSync(join(root, 'STOP')), agents, problems };
+  },
+};
+
+function main() {
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: {
+      root: { type: 'string' },
+      as: { type: 'string' },
+      agents: { type: 'string' },
+      'task-from': { type: 'string' },
+      to: { type: 'string' },
+      type: { type: 'string' },
+      subject: { type: 'string' },
+      re: { type: 'string' },
+      state: { type: 'string' },
+      note: { type: 'string' },
+      cost: { type: 'string' },
+      resume: { type: 'boolean' },
+    },
+  });
+  const [name, ...rest] = positionals;
+  if (!Object.hasOwn(commands, name ?? '')) {
+    throw new MailError(`usage: loop-mail <${Object.keys(commands).join('|')}> [options]`, EXIT.usage);
+  }
+  const root = resolve(values.root || process.env.LOOPKIT_MAIL || '.loop-mail');
+  values.as ??= process.env.LOOPKIT_AGENT;
+  console.log(JSON.stringify(commands[name](root, values, rest), null, 2));
+}
+
+try {
+  main();
+} catch (err) {
+  console.error(`loop-mail: ${err.message}`);
+  process.exit(err instanceof MailError ? err.code : EXIT.usage);
+}

@@ -1,0 +1,86 @@
+# Loopkit
+
+A cross-agent autonomous build loop built on open standards (`AGENTS.md` + `agentskills.io` `SKILL.md`), with a synced Claude Code plugin wrapper. You keep a backlog of small features; the loop builds one item in isolation, checks it with a separate agent and real gate commands, commits, and moves on.
+
+## Works across coding agents
+
+Canonical skills live in [`.agents/skills/`](.agents/skills/) (`loop-init` and `build-loop`). They work natively in OpenAI Codex CLI, Google Antigravity, Google Gemini CLI, GitHub Copilot, and Cursor, via headless commands in Grok Build and Qwen Code, and via generated command mirrors in [`plugins/loopkit/commands/`](plugins/loopkit/commands/) for Claude Code. See [docs/adapters.md](docs/adapters.md) for setup and optional cross-vendor maker/checker routing.
+
+## Autonomy modes
+
+Set `"autonomy"` in `loop.config.json` (schema: [loop.config.schema.json](loop.config.schema.json)):
+
+- **`full`** (default, backward-compatible): hands-off setup and execution; checker signs off visual work and clears gates; failures park `[!]` after configured retries.
+- **`hybrid`**: auto-approves routine logic work and agent-signed minor visual changes, while pausing (`[~]`) for a human at epic `(gate)` checkpoints, protected/high-risk path edits, oversized diffs, or parked `[!]` items.
+- **`review`**: confirms detected commands up front, parks `(visual)`/`(audio)` items as `[~]` for human sign-off at epic gates, and halts after two consecutive failures.
+
+Fine-tune any mode with optional `"checkpoints"` overrides (`visual`, `audio`, `gate`, `onFailure`, `protectedPaths`, `maxDiffLines`).
+
+## Install
+
+**Claude Code plugin:**
+
+```sh
+/plugin marketplace add besfort-ai/loopkit
+/plugin install loopkit@besfort
+```
+
+**Try without installing:**
+
+```sh
+claude --plugin-dir plugins/loopkit
+```
+
+**Other agents (Codex, Antigravity, Gemini CLI, Grok Build, Qwen Code):** point the tool at `.agents/skills/loop-init/SKILL.md` and `.agents/skills/build-loop/SKILL.md` (see [docs/adapters.md](docs/adapters.md)).
+
+## Use it in a repo
+
+1. Run `loop-init` (in Claude Code: `/loopkit:loop-init`, or `/loopkit:loop-init hybrid` / `/loopkit:loop-init review`). It detects commands, seeds `BACKLOG.md`, writes `loop.config.json` and logs, and proves the gate is green.
+2. Edit `BACKLOG.md` to steer the work, or let the loop work from what it seeded.
+3. Run `build-loop` (in Claude Code: `/loop /loopkit:build-loop`).
+
+## Several agents, day and night
+
+For agents in separate sessions, accounts or tools that should hand each other work and publish it without a person:
+
+| Script | What it does |
+|---|---|
+| `loop-mail.mjs` | A shared folder of message files. Tasks, questions, answers and results |
+| `loop-run.mjs` | Takes a task, runs Claude Code on it in a fresh worktree, runs your checks itself, stops at the limits you set |
+| `loop-publish.mjs` | Checks the result again and opens the pull request. The only one with a key to push |
+| `loop-review.mjs` | A separate review of every pull request, as a required check |
+
+Read [docs/unattended.md](docs/unattended.md) first. It also says what this does not protect you from.
+
+## Backlog format
+
+```markdown
+- [ ] Save and load. Done when: reload restores the full state. Round trip unit tested.
+- [ ] Draw the players. Done when: each shows on its tile. (visual)
+```
+
+Box states:
+
+- `[ ]` not started. The loop can pick it.
+- `[~]` built, waiting for human review (review mode visual/audio items, or hybrid escalations).
+- `[!]` parked after failing (with configured retries). Full and hybrid modes skip it and continue.
+- `[x]` done.
+
+## Files written in a target repo
+
+- `loop.config.json`: gate commands, autonomy mode, isolation, retries, optional runner routing.
+- `BACKLOG.md`: the work and item states.
+- `docs/loop-log.md`: human-readable pass log.
+- `docs/loop-log.jsonl`: structured pass log for stall detection and observability.
+
+## Local validation
+
+```sh
+node scripts/sync-plugin.mjs --check
+node scripts/validate.mjs
+node --test
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE). Report security problems as described in [SECURITY.md](SECURITY.md).
