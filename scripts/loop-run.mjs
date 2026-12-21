@@ -112,7 +112,8 @@ async function runChecks(config, tree, result) {
 function handOver(config, msg, tree, result) {
   const range = `origin/${config.base}..${tree.branch}`;
   if (mustGit(tree.path, ['rev-list', '--count', range]) === '0') return '';
-  if (hasSecret(addedByCommits(tree.path, range))) return 'the change contains something that looks like a secret';
+  const { diff, messages } = addedByCommits(tree.path, range);
+  if (hasSecret(`${diff}\n${messages}`)) return 'the change contains something that looks like a secret';
   mkdirSync(config.outbox, { recursive: true });
   const bundle = join(config.outbox, `${msg.id}.bundle`);
   mustGit(tree.path, ['bundle', 'create', '--quiet', `${bundle}.tmp`, range]);
