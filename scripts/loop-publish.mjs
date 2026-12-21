@@ -52,9 +52,9 @@ function inspect(config, note, ref) {
   const removed = files('D').filter((file) => new RegExp(config.testPattern).test(file));
   if (removed.length) return `it removes tests (${removed.join(', ')})`;
   // Every commit, not only the end result: the branch is public with all its steps.
-  const log = addedByCommits(config.repo, `${base}..${ref}`);
-  if (hasSecret(`${log}\n${note.title}\n${note.summary}`)) return 'it contains something that looks like a secret';
-  const found = findForbidden(config.forbidden, { diff: log, title: note.title, summary: note.summary, files: files('ACMT').join('\n') });
+  const { diff, messages } = addedByCommits(config.repo, `${base}..${ref}`);
+  if (hasSecret(`${diff}\n${messages}\n${note.title}\n${note.summary}`)) return 'it contains something that looks like a secret';
+  const found = findForbidden(config.forbidden, { diff, messages, title: note.title, summary: note.summary, files: files('ACMT').join('\n') });
   if (found) return `it contains internal notes (${found})`;
   return '';
 }

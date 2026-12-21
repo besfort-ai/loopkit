@@ -152,6 +152,7 @@ const refusals = {
   'a secret': [{ 'app.txt': `ghp_${'a'.repeat(36)}\n` }, {}, /secret/],
   'an internal code in the text': [{ 'app.txt': 'cloud path (PROJ-12)\n' }, {}, /internal notes \(PROJ-12\)/],
   'an internal number in a commit message': [{ 'app.txt': 'two\n' }, { message: 'As agreed in PROJ-7' }, /internal notes/],
+  'an internal code further down in a commit message': [{ 'app.txt': 'two\n' }, { message: 'Change the app\n\nAs agreed in PROJ-7' }, /internal notes \(PROJ-7\)/],
   'an internal code in the title': [{ 'app.txt': 'two\n' }, { title: 'Finish PROJ-9' }, /internal notes/],
 };
 for (const [name, [files, options, reason]] of Object.entries(refusals)) {

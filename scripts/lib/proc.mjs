@@ -26,10 +26,12 @@ export function fence() {
   return { code, wrap: (name, text, attributes = '') => `<${name}-${code}${attributes}>\n${text}\n</${name}-${code}>` };
 }
 
-// Every line the commits of a range bring in. Three gaps a plain "git log -p" leaves open are closed:
-// text added while merging, files marked as binary, and the commit messages themselves.
+// Everything the commits of a range bring in. Text added while merging and files marked as binary count too.
 export function addedByCommits(cwd, range) {
-  return mustGit(cwd, ['log', '-p', '--cc', '--text', '--no-ext-diff', '--no-textconv', '--no-color', '--unified=0', '--format=+%B', range]);
+  return {
+    diff: mustGit(cwd, ['log', '-p', '--cc', '--text', '--no-ext-diff', '--no-textconv', '--no-color', '--unified=0', '--format=', range]),
+    messages: mustGit(cwd, ['log', '--format=%B', range]),
+  };
 }
 
 // Looks for private words and codes in what would become public. Of a diff only the added lines count.
