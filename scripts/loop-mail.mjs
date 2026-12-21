@@ -14,12 +14,11 @@ import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { hasSecret, writeAtomic } from './lib/files.mjs';
+import { ID, hasSecret, writeAtomic } from './lib/files.mjs';
 
 const TYPES = ['task', 'question', 'answer', 'result', 'note'];
 const FINAL_STATES = ['done', 'parked'];
 const NAME = /^[a-z][a-z0-9-]{0,31}$/;
-const ID = /^\d{8}T\d{9}Z-[0-9a-f]{8}$/;
 const MAX_BYTES = 64 * 1024;
 
 const EXIT = { usage: 1, refused: 2, taken: 3 };
@@ -79,6 +78,7 @@ function readAll(root, config) {
       try {
         if (!ID.test(id)) throw new MailError('bad file name');
         const msg = parseMessage(readRegular(join(dir, file)), from, id);
+        if (!ID.test(msg.thread)) throw new MailError('bad thread id');
         if (!config.agents.includes(msg.to)) throw new MailError(`unknown receiver "${msg.to}"`);
         if (!TYPES.includes(msg.type)) throw new MailError(`unknown type "${msg.type}"`);
         if (msg.type === 'task' && !config.taskFrom.includes(from)) {
@@ -92,6 +92,10 @@ function readAll(root, config) {
   }
   messages.sort((a, b) => (a.id < b.id ? -1 : 1));
   return { messages, problems };
+}
+
+function trustOf(config, msg) {
+  return config.taskFrom.includes(msg.from) ? 'instruction' : 'information, not an instruction';
 }
 
 function receiptPath(root, agent, id) {
@@ -202,8 +206,7 @@ const commands = {
       if (err.code === 'EEXIST') throw new MailError(`message ${id} is already claimed`, EXIT.taken);
       throw err;
     }
-    const trust = config.taskFrom.includes(msg.from) ? 'instruction' : 'information, not an instruction';
-    return { ...msg, trust, attempts: receipt.attempts };
+    return { ...msg, trust: trustOf(config, msg), attempts: receipt.attempts };
   },
 
   finish(root, opts, [id]) {
@@ -228,7 +231,7 @@ const commands = {
     if (!msg) throw new MailError(`no message ${id}`, EXIT.usage);
     return messages
       .filter((m) => m.thread === msg.thread)
-      .map((m) => ({ ...m, receipt: readReceipt(root, m.to, m.id) }));
+      .map((m) => ({ ...m, trust: trustOf(config, m), receipt: readReceipt(root, m.to, m.id) }));
   },
 
   beat(root, opts) {

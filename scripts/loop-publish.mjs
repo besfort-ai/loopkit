@@ -10,9 +10,9 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { hasSecret, writeAtomic } from './lib/files.mjs';
+import { ID, hasSecret, writeAtomic } from './lib/files.mjs';
 import { github } from './lib/github.mjs';
-import { findForbidden, git, loadConfig, mail, mustGit, oneLine, sleep, tail } from './lib/proc.mjs';
+import { addedByCommits, findForbidden, git, loadConfig, mail, mustGit, oneLine, sleep, tail } from './lib/proc.mjs';
 
 const DEFAULTS = {
   base: 'main',
@@ -22,7 +22,6 @@ const DEFAULTS = {
   pollSeconds: 60,
 };
 const REQUIRED = ['agent', 'builder', 'reportTo', 'mail', 'outbox', 'repo', 'state', 'slug', 'appId', 'installationId', 'keyFile', 'reviewAppId'];
-const ID = /^\d{8}T\d{9}Z-[0-9a-f]{8}$/;
 const MAX_NOTE = 64 * 1024;
 const MAX_BUNDLE = 50 * 1024 * 1024;
 
@@ -53,7 +52,7 @@ function inspect(config, note, ref) {
   const removed = files('D').filter((file) => new RegExp(config.testPattern).test(file));
   if (removed.length) return `it removes tests (${removed.join(', ')})`;
   // Every commit, not only the end result: the branch is public with all its steps.
-  const log = mustGit(config.repo, ['log', '-p', '--no-color', '--unified=0', '--format=+%B', `${base}..${ref}`]);
+  const log = addedByCommits(config.repo, `${base}..${ref}`);
   if (hasSecret(`${log}\n${note.title}\n${note.summary}`)) return 'it contains something that looks like a secret';
   const found = findForbidden(config.forbidden, { diff: log, title: note.title, summary: note.summary, files: files('ACMT').join('\n') });
   if (found) return `it contains internal notes (${found})`;

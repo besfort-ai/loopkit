@@ -1,5 +1,6 @@
 // Processes, git and the mailbox, shared by the loop scripts.
 import { spawn, spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,6 +18,18 @@ export function loadConfig(path, { defaults, required, paths }) {
   if (missing.length) throw new Error(`${path} lacks ${missing.join(', ')}`);
   for (const key of paths) config[key] = resolve(dirname(path), config[key]);
   return config;
+}
+
+// Wraps text for a prompt. The random code keeps text from closing its own tag and posing as another part.
+export function fence() {
+  const code = randomBytes(8).toString('hex');
+  return { code, wrap: (name, text, attributes = '') => `<${name}-${code}${attributes}>\n${text}\n</${name}-${code}>` };
+}
+
+// Every line the commits of a range bring in. Three gaps a plain "git log -p" leaves open are closed:
+// text added while merging, files marked as binary, and the commit messages themselves.
+export function addedByCommits(cwd, range) {
+  return mustGit(cwd, ['log', '-p', '--cc', '--text', '--no-ext-diff', '--no-textconv', '--no-color', '--unified=0', '--format=+%B', range]);
 }
 
 // Looks for private words and codes in what would become public. Of a diff only the added lines count.

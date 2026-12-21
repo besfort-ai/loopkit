@@ -236,3 +236,39 @@ test('a change that is too big to review is refused without asking the model', a
   await s.review();
   assert.match(s.hub.checks[0].output.summary, /Split it/);
 });
+
+// Leaves the task branch in the middle of a merge with whatever main and other branches got meanwhile.
+function mergeInto(s, branches) {
+  const start = s.git('build', 'rev-parse', 'origin/main');
+  s.handOver({ 'app.txt': 'two\n' });
+  for (const [name, text] of Object.entries(branches)) {
+    s.git('build', 'checkout', '-q', '--detach', start);
+    writeFileSync(s.at('build', `${name}.txt`), text);
+    s.git('build', 'add', '-A');
+    s.git('build', 'commit', '-qm', 'Meanwhile');
+    s.git('build', 'push', '-q', 'origin', `HEAD:refs/heads/${name}`);
+  }
+  s.git('build', 'fetch', '-q', 'origin');
+  s.git('build', 'checkout', '-q', `task/${s.id}`);
+  s.git('build', 'merge', '-q', '--no-commit', ...Object.keys(branches).map((name) => `origin/${name}`));
+}
+
+for (const [name, branches] of Object.entries({ 'a merge': { main: 'x\n' }, 'a merge of three': { main: 'x\n', side: 'y\n' } })) {
+  test(`a secret that only ${name} brings in is found`, async (t) => {
+    const s = await setup(t);
+    mergeInto(s, branches);
+    s.handOver({ 'hidden.txt': `ghp_${'a'.repeat(36)}\n` }, { message: 'Merge main' });
+    assert.equal(s.git('build', 'log', '-1', '--format=%P').split(' ').length, 1 + Object.keys(branches).length);
+    await s.publish();
+    assert.equal(s.hub.pulls.length, 0);
+    assert.match(s.inbox('lead')[0].body, /secret/);
+  });
+}
+
+test('what main already contains is not held against a branch that merges it', async (t) => {
+  const s = await setup(t);
+  mergeInto(s, { main: `PROJ-12 ghp_${'a'.repeat(36)}\n` });
+  s.handOver({}, { message: 'Merge main' });
+  const res = await s.publish();
+  assert.equal(s.hub.pulls.length, 1, res.stderr);
+});

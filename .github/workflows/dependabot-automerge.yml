@@ -80,7 +80,7 @@ jobs:
               await new Promise((resolve) => setTimeout(resolve, 30 * 1000));
             }
 
-            await github.rest.pulls.merge({ owner, repo, pull_number: pr.number, sha, merge_method: 'merge' });
+            await github.rest.pulls.merge({ owner, repo, pull_number: pr.number, sha, merge_method: 'squash' });
             core.notice(`Merged #${pr.number} at ${sha}`);
             try {
               await github.rest.git.deleteRef({ owner, repo, ref: `heads/${pr.head.ref}` });

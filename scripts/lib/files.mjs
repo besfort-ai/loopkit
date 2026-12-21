@@ -11,6 +11,9 @@ const SECRETS = [
   /\bAKIA[0-9A-Z]{16}\b/,
 ];
 
+// Message ids become file, folder and branch names, so nothing else may pass as one.
+export const ID = /^\d{8}T\d{9}Z-[0-9a-f]{8}$/;
+
 export function hasSecret(text) {
   return SECRETS.some((re) => re.test(text));
 }
