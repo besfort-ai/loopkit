@@ -8,18 +8,27 @@ updates:
     day: monday
   open-pull-requests-limit: 3
   groups:
-    minor-and-patch:
+    patch:
+      patterns:
+      - '*'
+      update-types:
+      - patch
+    minor:
       patterns:
       - '*'
       update-types:
       - minor
+    security-patch:
+      applies-to: security-updates
+      patterns:
+      - '*'
+      update-types:
       - patch
-    security-minor-and-patch:
+    security-minor:
       applies-to: security-updates
       patterns:
       - '*'
       update-types:
       - minor
-      - patch
   cooldown:
     default-days: 7
