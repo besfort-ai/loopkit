@@ -26,13 +26,11 @@ export function fence() {
   return { code, wrap: (name, text, attributes = '') => `<${name}-${code}${attributes}>\n${text}\n</${name}-${code}>` };
 }
 
-// Everything the commits of a range bring in. Text added while merging and files marked as binary count too.
-export function addedByCommits(cwd, range) {
-  return {
-    diff: mustGit(cwd, ['log', '-p', '--cc', '--text', '--no-ext-diff', '--no-textconv', '--no-color', '--unified=0', '--format=', range]),
-    messages: mustGit(cwd, ['log', '--format=%B', range]),
-  };
-}
+// The full name, because a tag or a branch called "origin/main" would win over the short one.
+export const baseRef = (config) => `refs/remotes/origin/${config.base}`;
+
+// Shows every change as text, whatever .gitattributes, .gitmodules or the git settings say.
+export const DIFF = ['diff', '--text', '--no-ext-diff', '--no-textconv', '--no-color', '--ignore-submodules=none'];
 
 // Looks for private words and codes in what would become public. Of a diff only the added lines count.
 export function findForbidden(patterns, { diff = '', ...texts }) {
@@ -61,20 +59,22 @@ export function mail(config, args, input = '') {
   return JSON.parse(res.stdout);
 }
 
-export function git(cwd, args, env = {}) {
+export function git(cwd, args, env = {}, input = '') {
   // Hooks are off because the model can write to the repo's hook folder.
   const res = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
     cwd,
     encoding: 'utf8',
+    input,
     env: cleanEnv({ GIT_TERMINAL_PROMPT: '0', ...env }),
     maxBuffer: 256 * 1024 * 1024,
   });
   return { ok: res.status === 0, out: (res.stdout || '').trim(), err: (res.stderr || res.error?.message || '').trim() };
 }
 
-export function mustGit(cwd, args, env) {
-  const res = git(cwd, args, env);
-  if (!res.ok) throw new Error(`git ${args[0]}: ${tail(res.err)}`);
+export function mustGit(cwd, args, env, input) {
+  const res = git(cwd, args, env, input);
+  const command = args.find((arg, i) => arg !== '-c' && args[i - 1] !== '-c');
+  if (!res.ok) throw new Error(`git ${command}: ${tail(res.err)}`);
   return res.out;
 }
 

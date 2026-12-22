@@ -47,8 +47,8 @@ For agents in separate sessions, accounts or tools that should hand each other w
 |---|---|
 | `loop-mail.mjs` | A shared folder of message files. Tasks, questions, answers and results |
 | `loop-run.mjs` | Takes a task, runs Claude Code on it in a fresh worktree, runs your checks itself, stops at the limits you set |
-| `loop-publish.mjs` | Checks the result again and opens the pull request. The only one with a key to push |
-| `loop-review.mjs` | A separate review of every pull request, as a required check |
+| `loop-review.mjs` | A separate review of every finished change, before anything becomes public |
+| `loop-publish.mjs` | Checks the change again, opens the pull request and merges it when it's green. The only one with a token |
 
 Read [docs/unattended.md](docs/unattended.md) first. It also says what this does not protect you from.
 

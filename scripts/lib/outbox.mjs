@@ -1,0 +1,126 @@
+// Takes finished work out of the outbox of loop-run. The builder can change its outbox at any time,
+// so the reviewer and the publisher each work on their own copy and compare its digest.
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { join, resolve } from 'node:path';
+import { ID, hasSecret } from './files.mjs';
+import { DIFF, baseRef, findForbidden, git, mustGit, oneLine } from './proc.mjs';
+
+const MAX_NOTE = 64 * 1024;
+const MAX_BUNDLE = 50 * 1024 * 1024;
+
+export const OUTBOX_DEFAULTS = {
+  base: 'main',
+  forbidden: [],
+  // These names count in every folder.
+  protectedPaths: ['.github', '.claude', 'AGENTS.md', 'CLAUDE.md'],
+  testPattern: '(^|/)(tests?|testdata)/|_test\\.|\\.test\\.',
+};
+
+// Never follows a link, which could point at a file only this program may read.
+export function readRegular(path, max) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > max) throw new Error(`${path} is not a file of a sane size`);
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// Returns the note, the digest of note and bundle together, and the path of the copied bundle.
+export function collect(config, file, dir) {
+  const raw = readRegular(join(config.outbox, file), MAX_NOTE);
+  let note;
+  try {
+    note = JSON.parse(raw);
+  } catch {
+    throw new Error(`${file} is not JSON`);
+  }
+  const texts = [note?.title, note?.summary].every((text) => typeof text === 'string' && text.trim());
+  if (!texts || !ID.test(note.id) || !ID.test(note.thread) || file !== `${note.id}.json`) throw new Error(`${file} is invalid`);
+  const data = readRegular(join(config.outbox, `${note.id}.bundle`), MAX_BUNDLE);
+  mkdirSync(dir, { recursive: true });
+  const bundle = join(dir, `${note.id}.bundle`);
+  writeFileSync(bundle, data);
+  return {
+    note: { id: note.id, thread: note.thread, branch: `task/${note.thread}`, title: oneLine(note.title), summary: note.summary.trim() },
+    digest: createHash('sha256').update(createHash('sha256').update(raw).digest()).update(data).digest('hex'),
+    bundle,
+  };
+}
+
+// Reads which commit a bundle holds for a branch, and its pack. Git itself never opens the file: a file can
+// also pose as a link to a repository, and what that holds can change after the review.
+function readBundle(data, branch) {
+  const end = data.indexOf('\n\n');
+  const [first, ...lines] = data.subarray(0, Math.max(end, 0)).toString('latin1').split('\n');
+  const tip = lines.map((line) => line.match(/^([0-9a-f]{40}|[0-9a-f]{64}) (.+)$/)).find((found) => found?.[2] === `refs/heads/${branch}`);
+  return /^# v[23] git bundle$/.test(first) && tip ? { sha: tip[1], pack: data.subarray(end + 2) } : null;
+}
+
+// Brings the commits into the program's own clone and returns the newest one, or nothing for a broken bundle.
+export function unpack(config, note, bundle) {
+  mustGit(config.repo, ['fetch', '--quiet', '--no-tags', 'origin', `+refs/heads/${config.base}:${baseRef(config)}`]);
+  const work = readBundle(readFileSync(bundle), note.branch);
+  if (!work) return '';
+  // Strict, because broken objects can look different to each reader.
+  const stored = git(config.repo, ['index-pack', '--strict', '--fix-thin', '--stdin'], {}, work.pack);
+  if (!stored.ok) {
+    const packs = resolve(config.repo, mustGit(config.repo, ['rev-parse', '--git-path', 'objects/pack']));
+    try {
+      // A full disk is not the bundle's fault. Then this fails too, and the work is tried again later.
+      writeFileSync(join(packs, 'tmp_probe'), Buffer.alloc(4096));
+    } finally {
+      for (const file of readdirSync(packs).filter((name) => name.startsWith('tmp_'))) rmSync(join(packs, file), { force: true });
+    }
+    return '';
+  }
+  const complete = git(config.repo, ['rev-list', '--objects', '--quiet', work.sha, '--not', baseRef(config)]);
+  if (!complete.ok || !git(config.repo, ['update-ref', `refs/incoming/${note.branch}`, work.sha]).ok) return '';
+  return work.sha;
+}
+
+// Where the branch and main last met. With two such points a comparison can hide that a change undoes
+// earlier work, so that counts as none.
+export function meetingPoint(config, sha) {
+  const found = git(config.repo, ['merge-base', '--all', baseRef(config), sha]);
+  return found.ok && !found.out.includes('\n') ? found.out : '';
+}
+
+// Some file systems treat other spellings of a name as the same file.
+const plain = (path) => `/${path.replace(/\/$/, '')}/`.normalize('NFKC').toLowerCase();
+// Whether main changed one of these files after the review. Then a yes from before doesn't count any more:
+// it could bring back what a person has taken out since.
+export function isOutdated(config, sha, { start, main }) {
+  const files = mustGit(config.repo, [...DIFF, '--name-only', '--no-renames', '-z', start, sha, '--']).split('\0').filter(Boolean);
+  const range = `${main}..${baseRef(config)}`;
+  return files.length > 0 && mustGit(config.repo, ['--literal-pathspecs', 'rev-list', '--count', '--full-history', range, '--', ...files]) !== '0';
+}
+
+const isProtected = (config, file) => config.protectedPaths.some((name) => plain(file).includes(plain(name)));
+
+const SKIPS_TESTS = /\[(skip ci|ci skip|no ci|skip actions|actions skip)\]|^skip-checks:/im;
+
+// Returns why this change may not become public, or an empty string.
+export function inspect(config, note, sha) {
+  if (!sha) return 'its bundle is broken';
+  const start = meetingPoint(config, sha);
+  if (!start) return 'its history does not start from one point of the main branch';
+  const files = (filter) => mustGit(config.repo, [...DIFF, '--name-only', '--no-renames', '-z', `--diff-filter=${filter}`, start, sha, '--']).split('\0').filter(Boolean);
+  const touched = files('ACDMT').filter((file) => isProtected(config, file));
+  if (touched.length) return `it changes protected files (${touched.join(', ')}), which only a person may do`;
+  // ":<old mode> <new mode> <old id> <new id> <status>", then the path
+  const entries = mustGit(config.repo, [...DIFF, '--raw', '--no-renames', '-z', start, sha, '--']).split('\0');
+  const pointers = entries.filter((_, i) => i % 2 && /^:\d+ (120000|160000) /.test(entries[i - 1]));
+  if (pointers.length) return `it adds links or submodules (${pointers.join(', ')}), and those lead to files the review can't see`;
+  const removed = files('D').filter((file) => new RegExp(config.testPattern).test(file));
+  if (removed.length) return `it removes tests (${removed.join(', ')})`;
+  if (SKIPS_TESTS.test(`${note.title}\n${note.summary}`)) return 'its text tells GitHub to skip the tests';
+  const diff = mustGit(config.repo, [...DIFF, '--unified=0', start, sha, '--']);
+  if (hasSecret(`${diff}\n${note.title}\n${note.summary}`)) return 'it contains something that looks like a secret';
+  const found = findForbidden(config.forbidden, { diff, title: note.title, summary: note.summary, files: files('ACMT').join('\n') });
+  if (found) return `it contains internal notes (${found})`;
+  return '';
+}

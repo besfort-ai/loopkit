@@ -3,20 +3,17 @@
 Four small programs, plain Node.js 22 or newer, no dependencies. Each has one job and only the keys for that job.
 
 ```text
-lead ──task──▶ mailbox ──▶ loop-run ──bundle──▶ loop-publish ──▶ pull request ──▶ GitHub merges
-                  ▲          (no key)             (build key)          ▲            by its rules
-                  └────────── result, or a task to fix it ─────────────┤
-                                                               loop-review (review key)
+lead ──task──▶ mailbox ──▶ loop-run ──bundle──▶ loop-review ──verdict──▶ loop-publish ──▶ pull request ──▶ merged
+                  ▲        (no key)             (no key)                (the only token)       │
+                  └──────── result, or a task to fix it ───────────────────────┴───────────────┘
 ```
 
 ## Set it up
 
 1. **A machine of its own.** Use a virtual machine without access to your own files or network. An agent runs commands there.
-2. **One OS user per program.** The builder must not be able to read the two GitHub keys or write to another agent's mail folder.
-3. **Two GitHub Apps**, installed only on the repositories the agents work on:
-   - build: contents and pull requests, read and write
-   - review: checks, read and write; contents and pull requests, read
-4. **Rules for `main`**: pull request required, no force push, your tests and the check `agent-review` from the review app required. Turn on auto-merge.
+2. **One OS user per program.** The builder must not be able to read the token, write a verdict or write to another agent's mail folder.
+3. **One token for GitHub**, readable by the publisher only. Use a fine-grained token, limited to the repositories the agents work on, with an expiry: contents and pull requests read and write, actions read. No administration, no workflows.
+4. **Rules for `main`**: pull request required, your tests required, no force push, nobody on the bypass list. The token belongs to a person, so whatever that person may skip, the publisher may skip too.
 5. **A mailbox**: `node scripts/loop-mail.mjs init --agents lead,app,github --task-from lead,github`
 
 ## loop-run
@@ -41,15 +38,19 @@ lead ──task──▶ mailbox ──▶ loop-run ──bundle──▶ loop-p
 - A usage limit or an outage isn't an attempt. The runner waits and tries again.
 - `forbidden` holds patterns that must not become public, such as ticket numbers. Keep this file out of the public repository.
 
-## loop-publish
-
-Needs `agent`, `builder`, `reportTo`, `mail`, `outbox`, `repo` (its own bare clone), `state`, `slug`, `appId`, `installationId`, `keyFile` and `reviewAppId`.
-
-It refuses a change that touches `protectedPaths`, removes tests, or holds a secret or a `forbidden` pattern. Then nothing is pushed and the lead gets a message.
-
 ## loop-review
 
-Needs `repo` (its own clone), `work`, `slug`, `appId`, `installationId`, `keyFile` and `buildApp` (the login of the build app, such as `my-build[bot]`). Add your own points to look for in `rules`.
+Needs `outbox`, `verdicts` (a folder only the reviewer can write to), `repo` (its own clone) and `work`. It reads every finished change before anything becomes public and writes a verdict for exactly these commits, this title and this summary. Add your own points to look for in `rules`.
+
+## loop-publish
+
+Needs `agent`, `builder`, `reportTo`, `mail`, `outbox`, `verdicts`, `repo` (its own bare clone, with the name and address for commits set in it), `state`, `slug` and `tokenFile`.
+
+It refuses a change that touches `protectedPaths` (names that count in every folder), removes tests, adds links or submodules, or holds a secret or a `forbidden` pattern. Then nothing is pushed and the lead gets a message. A change the reviewer refused goes back to the builder, also without a push.
+
+What it pushes is one new commit with the reviewed files, title and summary. The builder's own commits and their messages stay on the machine. A yes ends when `main` changes one of the same files before the change is out.
+
+It merges a pull request itself, once at least one workflow succeeded, none failed and GitHub's own rules allow it. Commits it didn't push are never merged.
 
 ## Stop
 
@@ -60,5 +61,6 @@ Create a file named `STOP` in the mailbox. Running tasks finish, new ones don't 
 - The reviewer is a model too. It can miss the same mistake as the builder. Keep releases and production behind a person.
 - The secret check knows a few common key formats, not every secret.
 - A removed test file is refused by rule. A test that was only weakened has to be caught by the review.
+- GitHub doesn't know about the review. The publisher enforces it, so keep the token away from every other program.
 - The programs don't sandbox the agent. The virtual machine and the OS users do that.
 - There is no limit for all tasks together. Set one in your Claude account if you want it.

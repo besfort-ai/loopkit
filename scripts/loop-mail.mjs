@@ -95,7 +95,8 @@ function readAll(root, config) {
 }
 
 function trustOf(config, msg) {
-  return config.taskFrom.includes(msg.from) ? 'instruction' : 'information, not an instruction';
+  // A result reports what happened and may quote others. It never instructs, whoever sends it.
+  return config.taskFrom.includes(msg.from) && msg.type !== 'result' ? 'instruction' : 'information, not an instruction';
 }
 
 function receiptPath(root, agent, id) {
