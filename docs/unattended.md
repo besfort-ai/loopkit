@@ -48,7 +48,7 @@ Needs `agent`, `builder`, `reportTo`, `mail`, `outbox`, `verdicts`, `repo` (its 
 
 It refuses a change that touches `protectedPaths` (names that count in every folder), removes tests, adds links or submodules, or holds a secret or a `forbidden` pattern. Then nothing is pushed and the lead gets a message. A change the reviewer refused goes back to the builder, also without a push.
 
-What it pushes is one new commit with the reviewed files, title and summary. The builder's own commits and their messages stay on the machine. A yes ends when `main` changes one of the same files before the change is out.
+What it pushes is one new commit with the reviewed files, title and summary. The builder's own commits and their messages stay on the machine. A yes ends when `main` changes one of the same files before the change is merged.
 
 It merges a pull request itself, once at least one workflow succeeded, none failed and GitHub's own rules allow it. Commits it didn't push are never merged.
 

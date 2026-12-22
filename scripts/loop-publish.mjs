@@ -13,7 +13,7 @@ import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { writeAtomic } from './lib/files.mjs';
 import { github } from './lib/github.mjs';
-import { OUTBOX_DEFAULTS, collect, inspect, isOutdated, meetingPoint, readRegular, unpack } from './lib/outbox.mjs';
+import { OUTBOX_DEFAULTS, collect, fetchBase, inspect, isOutdated, meetingPoint, readRegular, unpack } from './lib/outbox.mjs';
 import { git, loadConfig, mail, mustGit, oneLine, sleep, tail } from './lib/proc.mjs';
 
 const DEFAULTS = { ...OUTBOX_DEFAULTS, pollSeconds: 60 };
@@ -35,6 +35,9 @@ function tell(config, to, type, re, subject, body) {
     }
   }
 }
+
+const askForUpdate = (config, { id, title }) =>
+  tell(config, config.builder, 'task', id, `Fix: ${title}`, `${config.base} moved on since the review. Bring the branch up to date with ${config.base} and check that the change is still right.`);
 
 const prPath = (config, thread) => join(config.state, `${thread}.json`);
 const save = (config, pr) => writeAtomic(prPath(config, pr.thread), JSON.stringify(pr, null, 2) + '\n');
@@ -86,20 +89,19 @@ async function publish(config, gh, file) {
     if (verdict.sha !== work) throw new Error('this is not the reviewed commit');
     const sha = isOutdated(config, work, verdict) ? '' : reviewedCommit(config, note, work, verdict);
     if (!sha) {
-      tell(config, config.builder, 'task', note.id, `Fix: ${note.title}`, `${config.base} moved on since this version. Bring the branch up to date with ${config.base} and check that the change is still right.`);
+      askForUpdate(config, note);
       return 'sent back';
     }
     const owner = config.slug.split('/')[0];
     const [open] = await gh.rest('GET', `/pulls?state=open&head=${owner}:${encodeURIComponent(note.branch)}&base=${config.base}`);
+    const text = { title: note.title, body: `${note.summary}\n\n---\nWritten and reviewed by automated agents.` };
+    // The text first: if GitHub fails here, nothing is half done.
+    if (open) await gh.rest('PATCH', `/pulls/${open.number}`, text);
     mustGit(config.repo, ['push', '--quiet', config.remote ?? `https://github.com/${config.slug}.git`, `${sha}:refs/heads/${note.branch}`], gh.gitEnv());
     mustGit(config.repo, ['update-ref', publishedRef(note), sha]);
-    const text = { title: note.title, body: `${note.summary}\n\n---\nWritten and reviewed by automated agents.` };
-    const remember = (number) => save(config, { number, thread: note.thread, id: note.id, ...text, sha });
-    // Before the next call, so that a failure there doesn't make this push look like somebody else's.
-    if (open) remember(open.number);
-    const pr = open ? await gh.rest('PATCH', `/pulls/${open.number}`, text) : await gh.rest('POST', '/pulls', { ...text, head: note.branch, base: config.base });
-    if (!open) remember(pr.number);
-    return `pull request ${pr.number}`;
+    const { number } = open ?? (await gh.rest('POST', '/pulls', { ...text, head: note.branch, base: config.base }));
+    save(config, { number, thread: note.thread, id: note.id, ...text, sha, start: verdict.start, main: verdict.main });
+    return `pull request ${number}`;
   } finally {
     rmSync(bundle, { force: true });
   }
@@ -146,6 +148,12 @@ async function follow(config, gh, pr) {
   // The rules of the repository decide too. This only makes sure that a missing rule doesn't mean no tests.
   const green = runs.some((run) => run.conclusion === 'success') && runs.every((run) => run.status === 'completed' && ['success', 'skipped', 'neutral'].includes(run.conclusion));
   if (!green || now.mergeable_state !== 'clean') return `pull request ${pr.number} (${now.mergeable_state})`;
+  fetchBase(config);
+  if (isOutdated(config, pr.sha, pr)) {
+    askForUpdate(config, pr);
+    sentBack();
+    return '';
+  }
   await gh.rest('PUT', `/pulls/${pr.number}/merge`, { sha: pr.sha, merge_method: 'squash', commit_title: `${pr.title} (#${pr.number})`, commit_message: pr.body });
   return '';
 }

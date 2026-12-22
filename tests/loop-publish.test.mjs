@@ -105,8 +105,8 @@ async function setup(t, extra = {}) {
     git('build', 'bundle', 'create', '-q', at('outbox', `${note}.bundle`), `origin/main..${branch}`);
     writeFileSync(at('outbox', `${note}.json`), JSON.stringify({ id: note, thread: id, title, summary }));
   };
-  const run = async (name, config) => {
-    const env = { PATH: process.env.PATH, HOME: dir };
+  const run = async (name, config, path = process.env.PATH) => {
+    const env = { PATH: path, HOME: dir };
     return promisify(execFile)(process.execPath, [join(scripts, name), '--config', at(config), '--once'], { env }).then(
       (r) => ({ status: 0, ...r }),
       (e) => ({ status: e.code, stdout: e.stdout, stderr: e.stderr }),
@@ -120,7 +120,7 @@ console.log(${JSON.stringify(JSON.stringify({ is_error: false, total_cost_usd: 0
 `);
     chmodSync(at('claude.mjs'), 0o755);
   };
-  const publish = () => run('loop-publish.mjs', 'publish.json');
+  const publish = (path) => run('loop-publish.mjs', 'publish.json', path);
   const review = () => run('loop-review.mjs', 'review.json');
   const branch = `task/${id}`;
   return {
@@ -262,6 +262,45 @@ test('a yes ends when main changed the same files since', async (t) => {
   assert.match(s.fixes()[0].body, /main moved on/);
 });
 
+test('a yes ends when main changed the same files while the pull request was open', async (t) => {
+  const s = await setup(t);
+  await s.good({ 'app.txt': 'two\n' });
+  pushMain(s, 'app.txt', 'two\n');
+  pushMain(s, 'app.txt', 'one\n', 'HEAD');
+  s.hub.finish(s.branch, 'success');
+  await s.publish();
+  await s.publish();
+  assert.equal(s.hub.merges.length, 0);
+  assert.equal(s.fixes().length, 1);
+  assert.match(s.fixes()[0].body, /main moved on/);
+});
+
+test('a file name that starts with a space counts too', async (t) => {
+  const s = await setup(t);
+  s.handOver({ ' app.txt': 'two\n' });
+  s.claude(yes);
+  await s.review();
+  pushMain(s, ' app.txt', 'x\n');
+  await s.publish();
+  assert.equal(s.hub.pulls.length, 0);
+  assert.match(s.fixes()[0].body, /main moved on/);
+});
+
+test('work stays when git is killed', async (t) => {
+  const s = await setup(t);
+  s.handOver({ 'app.txt': 'two\n' });
+  s.claude(yes);
+  await s.review();
+  const real = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  mkdirSync(s.at('bin'));
+  writeFileSync(s.at('bin', 'git'), `#!/bin/sh\ncase "$*" in *index-pack*) kill -9 $$;; esac\nexec ${real} "$@"\n`);
+  chmodSync(s.at('bin', 'git'), 0o755);
+  assert.equal((await s.publish(`${s.at('bin')}:${process.env.PATH}`)).status, 1);
+  assert.deepEqual(s.inbox('lead'), []);
+  await s.publish();
+  assert.equal(s.hub.pulls.length, 1);
+});
+
 test('a yes stays when main changed other files since', async (t) => {
   const s = await setup(t);
   s.handOver({ 'app.txt': 'two\n' });
@@ -298,7 +337,7 @@ test('a refusal reaches the lead, also when the title holds a key', async (t) =>
   assert.equal(s.inbox('lead')[0].subject, 'A change needs a look');
 });
 
-test('an outage right after a push does not look like a change by someone else', async (t) => {
+test('an outage in the middle of a new round does not look like a change by someone else', async (t) => {
   const s = await setup(t);
   await s.good({ 'app.txt': 'two\n' });
   s.hub.finish(s.branch, 'failure');

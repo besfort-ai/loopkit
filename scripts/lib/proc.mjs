@@ -68,7 +68,10 @@ export function git(cwd, args, env = {}, input = '') {
     env: cleanEnv({ GIT_TERMINAL_PROMPT: '0', ...env }),
     maxBuffer: 256 * 1024 * 1024,
   });
-  return { ok: res.status === 0, out: (res.stdout || '').trim(), err: (res.stderr || res.error?.message || '').trim() };
+  // Cut off, for example without memory. That says nothing about the question git was asked.
+  if (res.status === null) throw new Error(`git was cut off: ${res.error?.message ?? res.signal}`);
+  // Only the last line break goes, because a file name may start or end with a space.
+  return { ok: res.status === 0, out: res.stdout.replace(/\n$/, ''), err: res.stderr.trim() };
 }
 
 export function mustGit(cwd, args, env, input) {

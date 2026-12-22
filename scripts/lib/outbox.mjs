@@ -60,9 +60,11 @@ function readBundle(data, branch) {
   return /^# v[23] git bundle$/.test(first) && tip ? { sha: tip[1], pack: data.subarray(end + 2) } : null;
 }
 
+export const fetchBase = (config) => mustGit(config.repo, ['fetch', '--quiet', '--no-tags', 'origin', `+refs/heads/${config.base}:${baseRef(config)}`]);
+
 // Brings the commits into the program's own clone and returns the newest one, or nothing for a broken bundle.
 export function unpack(config, note, bundle) {
-  mustGit(config.repo, ['fetch', '--quiet', '--no-tags', 'origin', `+refs/heads/${config.base}:${baseRef(config)}`]);
+  fetchBase(config);
   const work = readBundle(readFileSync(bundle), note.branch);
   if (!work) return '';
   // Strict, because broken objects can look different to each reader.
@@ -89,8 +91,6 @@ export function meetingPoint(config, sha) {
   return found.ok && !found.out.includes('\n') ? found.out : '';
 }
 
-// Some file systems treat other spellings of a name as the same file.
-const plain = (path) => `/${path.replace(/\/$/, '')}/`.normalize('NFKC').toLowerCase();
 // Whether main changed one of these files after the review. Then a yes from before doesn't count any more:
 // it could bring back what a person has taken out since.
 export function isOutdated(config, sha, { start, main }) {
@@ -99,6 +99,8 @@ export function isOutdated(config, sha, { start, main }) {
   return files.length > 0 && mustGit(config.repo, ['--literal-pathspecs', 'rev-list', '--count', '--full-history', range, '--', ...files]) !== '0';
 }
 
+// Some file systems treat other spellings of a name as the same file.
+const plain = (path) => `/${path.replace(/\/$/, '')}/`.normalize('NFKC').toLowerCase();
 const isProtected = (config, file) => config.protectedPaths.some((name) => plain(file).includes(plain(name)));
 
 const SKIPS_TESTS = /\[(skip ci|ci skip|no ci|skip actions|actions skip)\]|^skip-checks:/im;
