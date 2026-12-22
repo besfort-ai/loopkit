@@ -12,7 +12,7 @@ import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { askClaude } from './lib/claude.mjs';
 import { ID, hasSecret, writeAtomic } from './lib/files.mjs';
-import { addedByCommits, cleanEnv, fence, findForbidden, git, loadConfig, mail, mustGit, oneLine, run, sleep, tail } from './lib/proc.mjs';
+import { DIFF, baseRef, cleanEnv, fence, findForbidden, git, loadConfig, mail, mustGit, oneLine, run, sleep, tail } from './lib/proc.mjs';
 
 const DEFAULTS = {
   base: 'main',
@@ -51,11 +51,11 @@ function prepareWorktree(config, thread) {
   mkdirSync(config.work, { recursive: true });
   mustGit(config.repo, ['worktree', 'prune']);
   if (!git(config.repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).ok) {
-    mustGit(config.repo, ['worktree', 'add', '--quiet', '-b', branch, path, `origin/${config.base}`]);
+    mustGit(config.repo, ['worktree', 'add', '--quiet', '-b', branch, path, baseRef(config)]);
     return { path, branch, note: '' };
   }
   mustGit(config.repo, ['worktree', 'add', '--quiet', path, branch]);
-  const merge = git(path, ['merge', '--quiet', '--no-edit', `origin/${config.base}`]);
+  const merge = git(path, ['merge', '--quiet', '--no-edit', baseRef(config)]);
   const conflict = merge.ok ? '' : ` Merging ${config.base} left conflicts, solve them first.`;
   return { path, branch, note: `This branch already holds earlier work on this task.${conflict}` };
 }
@@ -95,7 +95,7 @@ function buildPrompt(config, msg, history, tree, lastFailure) {
 async function runChecks(config, tree, result) {
   const cwd = tree.path;
   mustGit(cwd, ['add', '--all']);
-  const added = mustGit(cwd, ['diff', '--cached', '--text', '--no-color', '--unified=0', '--merge-base', `origin/${config.base}`]);
+  const added = mustGit(cwd, [...DIFF, '--cached', '--unified=0', '--merge-base', baseRef(config)]);
   const found = findForbidden(config.forbidden, { diff: added, title: result.title, summary: result.summary });
   if (found) return `Internal notes must not be in the change, its title or its summary. Found: ${found}`;
   for (const check of config.checks) {
@@ -110,10 +110,9 @@ async function runChecks(config, tree, result) {
 
 // Returns a reason when the work must not leave this machine.
 function handOver(config, msg, tree, result) {
-  const range = `origin/${config.base}..${tree.branch}`;
+  const range = `${baseRef(config)}..refs/heads/${tree.branch}`;
   if (mustGit(tree.path, ['rev-list', '--count', range]) === '0') return '';
-  const { diff, messages } = addedByCommits(tree.path, range);
-  if (hasSecret(`${diff}\n${messages}`)) return 'the change contains something that looks like a secret';
+  if (hasSecret(mustGit(tree.path, [...DIFF, '--unified=0', '--merge-base', baseRef(config), 'HEAD']))) return 'the change contains something that looks like a secret';
   mkdirSync(config.outbox, { recursive: true });
   const bundle = join(config.outbox, `${msg.id}.bundle`);
   mustGit(tree.path, ['bundle', 'create', '--quiet', `${bundle}.tmp`, range]);

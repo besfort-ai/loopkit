@@ -1,155 +1,183 @@
 #!/usr/bin/env node
-// Zero-dependency publisher: turns finished work from the outbox of loop-run into pull requests.
+// Zero-dependency publisher: turns reviewed work from the outbox of loop-run into pull requests.
 //
 //   node scripts/loop-publish.mjs --config loop.publish.json [--once]
 //
-// Run it as its own OS user. It is the only program with the key that can push, and it treats the
-// outbox as untrusted: it checks every bundle again before anything becomes public. It never merges
-// past a rule. It asks GitHub to merge once the rules of the repository are met, and sends the work
-// back as a follow-up task when a check or the review refuses it.
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync } from 'node:fs';
+// Run it as its own OS user. It is the only program with a token that can push, and it treats the
+// outbox as untrusted: it checks every bundle again before anything becomes public. Nothing leaves
+// without a yes from loop-review for exactly these commits, this title and this summary. It merges
+// when every workflow is green and GitHub allows it. Otherwise it sends the work back to the builder.
+// The builder's own commits stay on the machine: what goes out is one new commit with the reviewed files.
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { ID, hasSecret, writeAtomic } from './lib/files.mjs';
+import { writeAtomic } from './lib/files.mjs';
 import { github } from './lib/github.mjs';
-import { addedByCommits, findForbidden, git, loadConfig, mail, mustGit, oneLine, sleep, tail } from './lib/proc.mjs';
+import { OUTBOX_DEFAULTS, collect, inspect, isOutdated, meetingPoint, readRegular, unpack } from './lib/outbox.mjs';
+import { git, loadConfig, mail, mustGit, oneLine, sleep, tail } from './lib/proc.mjs';
 
-const DEFAULTS = {
-  base: 'main',
-  forbidden: [],
-  protectedPaths: ['.github/', '.claude/', 'AGENTS.md', 'CLAUDE.md'],
-  testPattern: '(^|/)(tests?|testdata)/|_test\\.|\\.test\\.',
-  pollSeconds: 60,
-};
-const REQUIRED = ['agent', 'builder', 'reportTo', 'mail', 'outbox', 'repo', 'state', 'slug', 'appId', 'installationId', 'keyFile', 'reviewAppId'];
-const MAX_NOTE = 64 * 1024;
-const MAX_BUNDLE = 50 * 1024 * 1024;
-
-const AUTO_MERGE = `mutation($id: ID!, $title: String!, $body: String!) {
-  enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH, commitHeadline: $title, commitBody: $body}) { clientMutationId }
-}`;
-
-function regularFile(path, max) {
-  const stat = lstatSync(path);
-  if (!stat.isFile() || stat.size > max) throw new Error(`${path} is not a file of a sane size`);
-  return path;
-}
-
-function readNote(config, file) {
-  const note = JSON.parse(readFileSync(regularFile(join(config.outbox, file), MAX_NOTE), 'utf8'));
-  const texts = [note.title, note.summary].every((text) => typeof text === 'string' && text.trim());
-  if (!ID.test(note.id) || !ID.test(note.thread) || file !== `${note.id}.json` || !texts) throw new Error(`${file} is invalid`);
-  return { id: note.id, thread: note.thread, branch: `task/${note.thread}`, title: oneLine(note.title), summary: note.summary.trim() };
-}
-
-// Returns why this change may not become public, or an empty string.
-function inspect(config, note, ref) {
-  const base = `origin/${config.base}`;
-  if (!git(config.repo, ['merge-base', base, ref]).ok) return 'it does not start from the main branch';
-  const files = (filter) => mustGit(config.repo, ['diff', '--name-only', '--no-renames', '-z', `--diff-filter=${filter}`, `${base}...${ref}`]).split('\0').filter(Boolean);
-  const touched = files('ACDMT').filter((file) => config.protectedPaths.some((p) => (p.endsWith('/') ? file.startsWith(p) : file === p)));
-  if (touched.length) return `it changes protected files (${touched.join(', ')}), which only a person may do`;
-  const removed = files('D').filter((file) => new RegExp(config.testPattern).test(file));
-  if (removed.length) return `it removes tests (${removed.join(', ')})`;
-  // Every commit, not only the end result: the branch is public with all its steps.
-  const { diff, messages } = addedByCommits(config.repo, `${base}..${ref}`);
-  if (hasSecret(`${diff}\n${messages}\n${note.title}\n${note.summary}`)) return 'it contains something that looks like a secret';
-  const found = findForbidden(config.forbidden, { diff, messages, title: note.title, summary: note.summary, files: files('ACMT').join('\n') });
-  if (found) return `it contains internal notes (${found})`;
-  return '';
-}
+const DEFAULTS = { ...OUTBOX_DEFAULTS, pollSeconds: 60 };
+const REQUIRED = ['agent', 'builder', 'reportTo', 'mail', 'outbox', 'verdicts', 'repo', 'state', 'slug', 'tokenFile'];
+const MAX_VERDICT = 256 * 1024;
 
 function tell(config, to, type, re, subject, body) {
+  const send = (receiver, kind, title, text) => mail(config, ['send', '--to', receiver, '--type', kind, '--re', re, '--subject', oneLine(title)], text);
   try {
-    mail(config, ['send', '--to', to, '--type', type, '--re', re, '--subject', oneLine(subject)], body);
+    return send(to, type, subject, body);
   } catch (err) {
-    // A full thread means the two sides go in circles. The lead has to look at it.
-    if (type !== 'task') throw err;
-    mail(config, ['send', '--to', config.reportTo, '--type', 'result', '--re', re, '--subject', oneLine(`Stuck: ${subject}`)], `${err.message}\n\n${body}`);
+    // The mailbox refused it: the thread is full, because the two sides go in circles, or the text quotes
+    // a key. The lead has to look at it.
+    const why = oneLine(err.message);
+    try {
+      return send(config.reportTo, 'result', `Stuck: ${subject}`, `${why}\n\n${body}`);
+    } catch {
+      return send(config.reportTo, 'result', 'A change needs a look', `The mailbox refused the full text: ${why}`);
+    }
   }
 }
 
 const prPath = (config, thread) => join(config.state, `${thread}.json`);
 const save = (config, pr) => writeAtomic(prPath(config, pr.thread), JSON.stringify(pr, null, 2) + '\n');
 
-async function publish(config, gh, note) {
-  const ref = `refs/incoming/${note.branch}`;
-  const bundle = regularFile(join(config.outbox, `${note.id}.bundle`), MAX_BUNDLE);
-  mustGit(config.repo, ['fetch', '--quiet', 'origin', `+refs/heads/${config.base}:refs/remotes/origin/${config.base}`]);
-  mustGit(config.repo, ['fetch', '--quiet', bundle, `+refs/heads/${note.branch}:${ref}`]);
-  const problem = inspect(config, note, ref);
-  if (problem) {
-    tell(config, config.reportTo, 'result', note.id, `Not published: ${note.title}`, `The change stays on this machine because ${problem}.`);
-    return 'refused';
-  }
-  const sha = mustGit(config.repo, ['rev-parse', ref]);
-  mustGit(config.repo, ['push', '--quiet', config.remote ?? `https://github.com/${config.slug}.git`, `${ref}:refs/heads/${note.branch}`], await gh.gitEnv());
-
-  const owner = config.slug.split('/')[0];
-  const body = `${note.summary}\n\n---\nWritten and checked by automated agents.`;
-  const [open] = await gh.rest('GET', `/pulls?state=open&head=${owner}:${encodeURIComponent(note.branch)}`);
-  const pr = open ?? (await gh.rest('POST', '/pulls', { title: note.title, body, head: note.branch, base: config.base }));
-  save(config, { number: pr.number, node: pr.node_id, thread: note.thread, id: note.id, title: open ? pr.title : note.title, body, sha });
-  await mergeWhenAllowed(gh, { node: pr.node_id, number: pr.number, title: open ? pr.title : note.title, body, sha });
-  return `pull request ${pr.number}`;
+// Null as long as there is no review of exactly this version.
+function verdictFor(config, note, digest) {
+  const path = join(config.verdicts, `${note.id}.json`);
+  if (!existsSync(path)) return null;
+  const verdict = JSON.parse(readRegular(path, MAX_VERDICT));
+  return verdict.digest === digest ? verdict : null;
 }
 
-async function mergeWhenAllowed(gh, pr) {
+const publishedRef = (note) => `refs/published/${note.branch}`;
+
+// One commit with the reviewed files, title and summary, on top of what is already public of this branch.
+// So a refused version, and every step in between, never leaves the machine. Returns nothing when GitHub
+// would compare from another point than the reviewer did, because then the merge could undo work on main.
+function reviewedCommit(config, note, sha, { start, at }) {
+  const files = (commit) => mustGit(config.repo, ['rev-parse', '--verify', `${commit}^{tree}`]);
+  const last = git(config.repo, ['rev-parse', '--verify', '--quiet', publishedRef(note)]).out;
+  const hasStart = last && git(config.repo, ['merge-base', '--is-ancestor', start, last]).ok;
+  const parents = [last, hasStart ? '' : start].filter(Boolean).flatMap((commit) => ['-p', commit]);
+  // With the time of the review a second try after a cut-off push gives the same commit.
+  const commit =
+    hasStart && files(last) === files(sha)
+      ? last
+      : mustGit(config.repo, ['-c', 'user.useConfigOnly=true', 'commit-tree', ...parents, '-m', note.title, '-m', note.summary, files(sha)], {
+          GIT_AUTHOR_DATE: at,
+          GIT_COMMITTER_DATE: at,
+        });
+  return meetingPoint(config, commit) === start ? commit : '';
+}
+
+async function publish(config, gh, file) {
+  const { note, digest, bundle } = collect(config, file, join(config.state, 'incoming'));
   try {
-    await gh.graphql(AUTO_MERGE, { id: pr.node, title: `${pr.title} (#${pr.number})`, body: pr.body });
-  } catch (err) {
-    // GitHub refuses to queue a pull request that could be merged right away.
-    if (!/clean status/i.test(err.message)) throw err;
-    await gh.rest('PUT', `/pulls/${pr.number}/merge`, { sha: pr.sha, merge_method: 'squash', commit_title: `${pr.title} (#${pr.number})`, commit_message: pr.body });
+    const work = unpack(config, note, bundle);
+    const problem = inspect(config, note, work);
+    if (problem) {
+      tell(config, config.reportTo, 'result', note.id, `Not published: ${note.title}`, `The change stays on this machine because ${problem}.`);
+      return 'refused';
+    }
+    const verdict = verdictFor(config, note, digest);
+    if (!verdict) return '';
+    if (verdict.approve !== true) {
+      tell(config, config.builder, 'task', note.id, `Fix: ${note.title}`, `The review refused the change. Nothing is public yet. Fix it on the same branch.\n${tail(String(verdict.text))}`);
+      return 'sent back';
+    }
+    if (verdict.sha !== work) throw new Error('this is not the reviewed commit');
+    const sha = isOutdated(config, work, verdict) ? '' : reviewedCommit(config, note, work, verdict);
+    if (!sha) {
+      tell(config, config.builder, 'task', note.id, `Fix: ${note.title}`, `${config.base} moved on since this version. Bring the branch up to date with ${config.base} and check that the change is still right.`);
+      return 'sent back';
+    }
+    const owner = config.slug.split('/')[0];
+    const [open] = await gh.rest('GET', `/pulls?state=open&head=${owner}:${encodeURIComponent(note.branch)}&base=${config.base}`);
+    mustGit(config.repo, ['push', '--quiet', config.remote ?? `https://github.com/${config.slug}.git`, `${sha}:refs/heads/${note.branch}`], gh.gitEnv());
+    mustGit(config.repo, ['update-ref', publishedRef(note), sha]);
+    const text = { title: note.title, body: `${note.summary}\n\n---\nWritten and reviewed by automated agents.` };
+    const remember = (number) => save(config, { number, thread: note.thread, id: note.id, ...text, sha });
+    // Before the next call, so that a failure there doesn't make this push look like somebody else's.
+    if (open) remember(open.number);
+    const pr = open ? await gh.rest('PATCH', `/pulls/${open.number}`, text) : await gh.rest('POST', '/pulls', { ...text, head: note.branch, base: config.base });
+    if (!open) remember(pr.number);
+    return `pull request ${pr.number}`;
+  } finally {
+    rmSync(bundle, { force: true });
   }
+}
+
+// Only the names of the failed steps. The output of a run could carry instructions.
+async function describe(gh, run) {
+  const { jobs } = await gh.rest('GET', `/actions/runs/${run.id}/jobs?per_page=100`);
+  const failed = jobs.filter((job) => !['success', 'skipped', 'neutral'].includes(job.conclusion));
+  const where = failed.map((job) => [job.name, job.steps?.find((step) => step.conclusion === 'failure')?.name].filter(Boolean).join(' / '));
+  return `${run.name} failed (${where.join(', ')}). See ${run.html_url}`;
 }
 
 async function follow(config, gh, pr) {
   const now = await gh.rest('GET', `/pulls/${pr.number}`);
-  const finish = () => renameSync(prPath(config, pr.thread), join(config.state, 'closed', `${pr.thread}-${pr.number}.json`));
   if (now.merged || now.state === 'closed') {
-    const what = now.merged ? 'Merged' : 'Closed without merging';
-    tell(config, config.reportTo, 'result', pr.id, `${what}: ${pr.title}`, now.html_url);
-    finish();
-    return;
+    tell(config, config.reportTo, 'result', pr.id, `${now.merged ? 'Merged' : 'Closed without merging'}: ${pr.title}`, now.html_url);
+    renameSync(prPath(config, pr.thread), join(config.state, 'closed', `${pr.thread}-${pr.number}.json`));
+    return '';
   }
-  const sentBack = pr.sentBack === now.head.sha;
-  if (sentBack) return;
-  let why = '';
-  if (now.mergeable_state === 'dirty') why = `${config.base} moved on and the branch has conflicts now.`;
-  const refused = (await gh.checks(now.head.sha)).filter((check) => check.done && !check.ok);
-  for (const check of refused) {
-    // Only the review app's text is passed on. Everyone else's could carry instructions.
-    const text = check.app === config.reviewAppId ? `\n${tail(check.text)}` : ` See ${check.url}`;
-    why += `\n${check.name} refused it.${text}`;
+  if (pr.sentBack === now.head.sha) return '';
+  const sentBack = () => save(config, { ...pr, sentBack: now.head.sha });
+  if (now.head.sha !== pr.sha) {
+    // Somebody else pushed to the branch, so the review doesn't cover it any more.
+    tell(config, config.reportTo, 'result', pr.id, `Changed by someone else: ${pr.title}`, `${now.html_url} holds commits that were not reviewed. A person has to decide.`);
+    sentBack();
+    return '';
   }
-  if (!why) return;
-  tell(config, config.builder, 'task', pr.id, `Fix: ${pr.title}`, `Pull request ${pr.number} can't be merged yet. Fix it on the same branch.\n${why.trim()}`);
-  save(config, { ...pr, sentBack: now.head.sha });
+  const { workflow_runs: runs } = await gh.rest('GET', `/actions/runs?head_sha=${pr.sha}&per_page=100`);
+  const failed = runs.filter((run) => run.status === 'completed' && ['failure', 'timed_out', 'startup_failure'].includes(run.conclusion));
+  const why = [];
+  if (now.mergeable_state === 'dirty') why.push(`${config.base} moved on and the branch has conflicts now.`);
+  for (const run of failed) why.push(await describe(gh, run));
+  if (why.length) {
+    tell(config, config.builder, 'task', pr.id, `Fix: ${pr.title}`, `Pull request ${pr.number} can't be merged yet. Fix it on the same branch.\n${why.join('\n')}`);
+    sentBack();
+    return '';
+  }
+  if (runs.some((run) => ['cancelled', 'action_required', 'stale'].includes(run.conclusion))) {
+    tell(config, config.reportTo, 'result', pr.id, `Needs a look: ${pr.title}`, `A workflow was cancelled or waits for a person: ${now.html_url}`);
+    sentBack();
+    return '';
+  }
+  // The rules of the repository decide too. This only makes sure that a missing rule doesn't mean no tests.
+  const green = runs.some((run) => run.conclusion === 'success') && runs.every((run) => run.status === 'completed' && ['success', 'skipped', 'neutral'].includes(run.conclusion));
+  if (!green || now.mergeable_state !== 'clean') return `pull request ${pr.number} (${now.mergeable_state})`;
+  await gh.rest('PUT', `/pulls/${pr.number}/merge`, { sha: pr.sha, merge_method: 'squash', commit_title: `${pr.title} (#${pr.number})`, commit_message: pr.body });
+  return '';
 }
 
 async function pass(config, gh) {
   const failures = [];
+  const waiting = [];
   const files = existsSync(config.outbox) ? readdirSync(config.outbox).filter((f) => f.endsWith('.json')).sort() : [];
   for (const file of files) {
     try {
-      const note = readNote(config, file);
       if (existsSync(join(config.state, 'handled', file))) continue;
-      const outcome = await publish(config, gh, note);
+      const outcome = await publish(config, gh, file);
+      if (!outcome) {
+        waiting.push(`review of ${file}`);
+        continue;
+      }
       writeAtomic(join(config.state, 'handled', file), JSON.stringify({ outcome, at: new Date().toISOString() }) + '\n');
-      console.log(`${new Date().toISOString()} ${note.id} ${outcome}`);
+      console.log(`${new Date().toISOString()} ${file} ${outcome}`);
     } catch (err) {
       failures.push(`${file}: ${err.message}`);
     }
   }
   for (const file of readdirSync(config.state).filter((f) => f.endsWith('.json'))) {
     try {
-      await follow(config, gh, JSON.parse(readFileSync(join(config.state, file), 'utf8')));
+      const open = await follow(config, gh, JSON.parse(readFileSync(join(config.state, file), 'utf8')));
+      if (open) waiting.push(open);
     } catch (err) {
       failures.push(`${file}: ${err.message}`);
     }
   }
-  mail(config, ['beat', '--state', failures.length ? 'trouble' : 'idle', '--note', oneLine(failures.join(' | '))]);
+  const state = failures.length ? 'trouble' : waiting.length ? 'waiting' : 'idle';
+  mail(config, ['beat', '--state', state, '--note', oneLine([...failures, ...waiting].join(' | '))]);
   for (const failure of failures) console.error(`loop-publish: ${failure}`);
   return failures.length;
 }
@@ -157,7 +185,7 @@ async function pass(config, gh) {
 async function main() {
   const { values } = parseArgs({ options: { config: { type: 'string' }, once: { type: 'boolean' } } });
   if (!values.config) throw new Error('usage: loop-publish --config loop.publish.json [--once]');
-  const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['mail', 'outbox', 'repo', 'state', 'keyFile'] });
+  const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['mail', 'outbox', 'verdicts', 'repo', 'state', 'tokenFile'] });
   for (const dir of ['handled', 'closed']) mkdirSync(join(config.state, dir), { recursive: true });
   const gh = github(config);
   for (;;) {
