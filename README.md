@@ -1,6 +1,19 @@
 # Loopkit
 
-A cross-agent autonomous build loop built on open standards (`AGENTS.md` + `agentskills.io` `SKILL.md`), with a synced Claude Code plugin wrapper. You keep a backlog of small features; the loop builds one item in isolation, checks it with a separate agent and real gate commands, commits, and moves on.
+**Write down what you want built. Coding agents build it one piece at a time, and a second agent checks each piece.**
+
+```mermaid
+flowchart LR
+  A[Your backlog] --> B[Build one item<br/>in isolation]
+  B --> C{A separate agent<br/>and your own checks}
+  C -->|green| D[Commit]
+  C -->|red| B
+  D --> A
+```
+
+An agent that checks its own work tends to like it. Loopkit gives that job to another agent and to your real commands, such as tests, lint and build. What keeps failing is parked for you, and the loop moves on.
+
+It's built on open standards (`AGENTS.md` and `agentskills.io` `SKILL.md`), so it isn't tied to one coding agent. For Claude Code there is a plugin.
 
 ## Works across coding agents
 
