@@ -81,22 +81,72 @@ export function mustGit(cwd, args, env, input) {
   return res.out;
 }
 
-// Runs a program in its own process group, so a timeout also ends everything it started.
+// What run() has started and not seen the end of yet: for each one a function that ends it.
+const running = new Set();
+let stopping = false;
+let grace = 10;
+
+// Ctrl+C reaches only the program itself, because run() gives every child its own process group. So this ends the
+// children first and then leaves. The work in progress never goes on in between, and its files stay as they are.
+export function stopOnSignal({ stopSeconds }) {
+  grace = stopSeconds;
+  const stop = () => {
+    if (stopping) return;
+    stopping = true;
+    if (!running.size) process.exit(0);
+    for (const end of running) end();
+  };
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, stop);
+}
+
+// Adds the groups of everything that runs below these process groups, because Claude gives its shells groups of
+// their own. Not found: a program in its own group whose parent has ended, and anything on a system without ps.
+function addGroupsBelow(groups) {
+  const { stdout, signal } = spawnSync('ps', ['-A', '-o', 'pid=', '-o', 'ppid=', '-o', 'pgid='], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  // A second Ctrl+C ended ps.
+  if (signal === 'SIGINT') return addGroupsBelow(groups);
+  const rows = (stdout ?? '').split('\n').map((line) => line.trim().split(/\s+/).map(Number));
+  const found = new Set();
+  for (let before = -1; before !== found.size; ) {
+    before = found.size;
+    for (const [pid, parent, group] of rows) {
+      if (!(group > 1) || !(groups.has(group) || found.has(parent))) continue;
+      found.add(pid);
+      groups.add(group);
+    }
+  }
+}
+
+// Runs a program in its own process group. A timeout or a stop also ends what it started, as far as
+// addGroupsBelow() finds it: first with SIGTERM, then with SIGKILL.
 export function run(command, args, { cwd, env, input = '', minutes, shell = false }) {
   return new Promise((done) => {
     const child = spawn(command, args, { cwd, env, shell, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
     const out = [];
     const err = [];
+    const groups = new Set(child.pid ? [child.pid] : []);
     let timedOut = false;
+    let lastCall = null;
     const kill = (signal) => {
-      try {
-        process.kill(-child.pid, signal);
-      } catch {}
+      for (const group of groups) {
+        try {
+          process.kill(-group, signal);
+        } catch {}
+      }
     };
+    const end = () => {
+      if (lastCall) return;
+      addGroupsBelow(groups);
+      kill('SIGTERM');
+      lastCall = setTimeout(() => {
+        addGroupsBelow(groups);
+        kill('SIGKILL');
+      }, grace * 1000);
+    };
+    running.add(end);
     const timer = setTimeout(() => {
       timedOut = true;
-      kill('SIGTERM');
-      setTimeout(() => kill('SIGKILL'), 10_000).unref();
+      end();
     }, minutes * 60_000);
     child.stdout.on('data', (chunk) => out.push(chunk));
     child.stderr.on('data', (chunk) => err.push(chunk));
@@ -104,7 +154,14 @@ export function run(command, args, { cwd, env, input = '', minutes, shell = fals
     child.stdin.end(input);
     const finish = (code, problem = '') => {
       clearTimeout(timer);
+      clearTimeout(lastCall);
+      if (lastCall) addGroupsBelow(groups);
       kill('SIGKILL');
+      running.delete(end);
+      if (stopping) {
+        if (!running.size) process.exit(0);
+        return;
+      }
       const text = (chunks) => Buffer.concat(chunks).toString('utf8');
       done({ code, timedOut, stdout: text(out), stderr: text(err) + problem });
     };

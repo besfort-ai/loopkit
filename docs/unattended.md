@@ -60,6 +60,12 @@ A check that isn't a job of a GitHub Actions workflow needs a token that can als
 
 Create a file named `STOP` in the mailbox. Running tasks finish, new ones don't start.
 
+To stop `loop-run` or `loop-review` without waiting for the task, press Ctrl+C or send it SIGTERM. It asks Claude and the programs Claude started to end. What is left when Claude has ended, or after `stopSeconds` (10), it ends by force. Then it leaves.
+
+- It deletes no folder. The next start of `loop-run` goes on with the files that are there, and the stop counts as an attempt. `loop-review` starts the review again.
+- It finds the programs with `ps`. Without `ps` it ends only Claude's own process group. It never finds a program that runs in a process group of its own and whose parent has ended, such as a daemon.
+- A git command that is running, for example a slow fetch, ends first when only the program itself gets the signal. Ctrl+C in a terminal ends it too.
+
 ## What this does not do
 
 - The reviewer is a model too. It can miss the same mistake as the builder. Keep releases and production behind a person.

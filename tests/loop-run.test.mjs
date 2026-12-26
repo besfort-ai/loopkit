@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -11,13 +11,30 @@ const id = ['-c', 'user.name=test', '-c', 'user.email=test@example.com'];
 
 // A stand-in for Claude: each run takes the next step from plan.json and does what it says.
 const FAKE = `#!/usr/bin/env node
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { appendFileSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 const dir = ${'process.env.HOME'};
 const plan = JSON.parse(readFileSync(dir + '/plan.json', 'utf8'));
 const step = plan.shift();
 writeFileSync(dir + '/plan.json', JSON.stringify(plan));
-appendFileSync(dir + '/calls.jsonl', JSON.stringify({ args: process.argv.slice(2), prompt: readFileSync(0, 'utf8'), env: Object.keys(process.env) }) + '\\n');
+appendFileSync(dir + '/calls.jsonl', JSON.stringify({ pid: process.pid, args: process.argv.slice(2), prompt: readFileSync(0, 'utf8'), env: Object.keys(process.env) }) + '\\n');
 for (const [file, text] of Object.entries(step.write ?? {})) writeFileSync(file, text);
+const pids = [process.pid];
+const idle = 'setInterval(() => {}, 1000);';
+const ready = 'require("fs").appendFileSync(process.env.HOME + "/ready", ".");';
+// What a program does that isn't over at the first signal: nothing, or it starts one more.
+const ignore = 'process.on("SIGTERM", () => {});';
+const more = 'process.on("SIGTERM", () => require("fs").appendFileSync(process.env.HOME + "/late", require("child_process").spawn(process.execPath, ["-e", "' + idle + '"], { stdio: "ignore", detached: true }).pid + ","));';
+const start = (detached) => {
+  pids.push(spawn(process.execPath, ['-e', (step.stubborn ? ignore : step.slow ? more : '') + idle + ready], { stdio: 'ignore', detached }).pid);
+  writeFileSync(dir + '/pids.tmp', JSON.stringify(pids));
+  renameSync(dir + '/pids.tmp', dir + '/pids.json');
+};
+if (step.stubborn) process.on('SIGTERM', () => start(true));
+if (step.slow) process.on('SIGTERM', () => setTimeout(() => (writeFileSync(dir + '/tidy', ''), process.exit()), 1500));
+// One in the group of Claude and one in its own, as the shells of Claude Code are.
+if (step.children) [false, true].forEach(start);
+if (step.wait) await new Promise((over) => setTimeout(over, step.wait));
 if (step.hang) setInterval(() => {}, 1000);
 else console.log(JSON.stringify({ is_error: false, subtype: 'success', total_cost_usd: 1, ...step.out }));
 `;
@@ -27,7 +44,12 @@ const down = { is_error: true, terminal_reason: 'api_error', total_cost_usd: 0, 
 
 function setup(t, plan, extra = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'loop-run-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const started = [];
+  t.after(() => {
+    const left = existsSync(join(dir, 'pids.json')) ? pidsOf({ dir }) : [];
+    for (const pid of [...started, ...left, ...lateOf({ dir }), ...calls().map((call) => call.pid)].filter(alive)) process.kill(pid, 'SIGKILL');
+    rmSync(dir, { recursive: true, force: true });
+  });
   const git = (cwd, ...args) => execFileSync('git', [...id, ...args], { cwd, encoding: 'utf8' }).trim();
   mkdirSync(join(dir, 'origin'));
   git(join(dir, 'origin'), 'init', '-q', '-b', 'main');
@@ -48,14 +70,28 @@ function setup(t, plan, extra = {}) {
   mail(['init', '--agents', 'lead,relay,app,github', '--task-from', 'lead,github']);
   const send = (type = 'task', from = 'lead', more = []) =>
     mail(['send', '--as', from, '--to', 'relay', '--type', type, '--subject', 'Add new.txt', ...more], 'Please add it.');
-  const run = () => spawnSync(process.execPath, [join(scripts, 'loop-run.mjs'), '--config', join(dir, 'run.json'), '--once'], {
-    encoding: 'utf8',
-    env: { PATH: process.env.PATH, HOME: dir, SOME_PRIVATE_THING: 'x' },
-  });
+  const command = [join(scripts, 'loop-run.mjs'), '--config', join(dir, 'run.json'), '--once'];
+  const env = { PATH: process.env.PATH, HOME: dir, SOME_PRIVATE_THING: 'x' };
+  const run = (path = env.PATH) => spawnSync(process.execPath, command, { encoding: 'utf8', env: { ...env, PATH: path } });
+  // The same without waiting for the end.
+  const start = (flags = []) => {
+    const child = spawn(process.execPath, [...flags, ...command], { env, stdio: ['ignore', 'ignore', 'pipe'] });
+    started.push(child.pid);
+    let stderr = '';
+    child.stderr.on('data', (chunk) => (stderr += chunk));
+    const ended = new Promise((over) => child.on('close', (code, signal) => over({ code, signal, stderr })));
+    return { pid: child.pid, kill: (signal) => child.kill(signal), ended };
+  };
+  const until = async (ready) => {
+    for (const end = Date.now() + 20_000; !ready(); ) {
+      if (Date.now() > end) throw new Error('waited too long');
+      await new Promise((over) => setTimeout(over, 20));
+    }
+  };
   const calls = () => (existsSync(join(dir, 'calls.jsonl')) ? readFileSync(join(dir, 'calls.jsonl'), 'utf8').trim().split('\n').map(JSON.parse) : []);
   const relay = () => mail(['status']).agents.relay;
   const reports = () => mail(['inbox', '--as', 'lead']).messages;
-  return { dir, git, mail, send, run, calls, relay, reports };
+  return { dir, git, mail, send, run, start, until, calls, relay, reports };
 }
 
 test('a finished task leaves as a bundle, a report and a cost', (t) => {
@@ -114,10 +150,11 @@ test('the money limit counts over all attempts of a task', (t) => {
 });
 
 test('a run that hangs is ended', (t) => {
-  const s = setup(t, [{ hang: true }], { taskMinutes: 0.01, maxAttempts: 1 });
+  const s = setup(t, [{ children: true, hang: true }], { taskMinutes: 0.03, maxAttempts: 1 });
   s.send();
   s.run();
   assert.equal(s.relay().parked, 1);
+  assert.deepEqual(pidsOf(s).map(alive), [false, false, false]);
 });
 
 test('after a power cut the task goes on with the files that were there', (t) => {
@@ -220,4 +257,198 @@ test('an internal code is sent back, also in a file marked as binary', (t) => {
   s.run();
   assert.match(s.calls()[1].prompt, /Found: PROJ-12/);
   assert.equal(s.relay().done, 1);
+});
+
+// Two starts read the same old lock. The first one goes on when the second has read it too, and the second one
+// when the first has taken the lock. Neither waits longer than a second.
+const MEET = `import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const read = fs.readFileSync;
+const [first, second] = ['/first', '/second'].map((name) => process.env.HOME + name);
+const turn = new Int32Array(new SharedArrayBuffer(4));
+const until = (ready) => {
+  for (let i = 0; i < 100 && !ready(); i++) Atomics.wait(turn, 0, 0, 10);
+};
+fs.readFileSync = (path, ...rest) => {
+  const found = read(path, ...rest);
+  if (String(path).endsWith('runner.lock')) {
+    const isFirst = !fs.existsSync(first);
+    fs.writeFileSync(isFirst ? first : second, '');
+    until(() => (isFirst ? fs.existsSync(second) : fs.existsSync(path) && ![found, ''].includes(read(path, ...rest))));
+  }
+  return found;
+};
+syncBuiltinESMExports();
+`;
+
+test('of two runners that find the same old lock only one starts', async (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, wait: 2000, out: done() }, { write: { 'new.txt': 'hi\n' }, wait: 2000, out: done() }]);
+  const { id: task } = s.send();
+  s.mail(['claim', task, '--as', 'relay']);
+  mkdirSync(join(s.dir, 'work'));
+  writeFileSync(join(s.dir, 'work', 'runner.lock'), '999999');
+  writeFileSync(join(s.dir, 'meet.mjs'), MEET);
+  const meet = ['--import', join(s.dir, 'meet.mjs')];
+  const both = await Promise.all([s.start(meet).ended, s.start(meet).ended]);
+  assert.equal(s.calls().length, 1, 'two at once would work in the same folder');
+  assert.deepEqual(both.map((r) => r.code).sort(), [0, 1], both.map((r) => r.stderr).join('\n'));
+  assert.match(both.find((r) => r.code === 1).stderr, /another runner/);
+  assert.deepEqual(readdirSync(join(s.dir, 'work')), []);
+});
+
+test('a second runner is refused and leaves the lock of the first alone', async (t) => {
+  const s = setup(t, [{ hang: true }]);
+  s.send();
+  const first = s.start();
+  await s.until(() => s.calls().length);
+  const second = s.run();
+  assert.equal(second.status, 1);
+  assert.match(second.stderr, new RegExp(`another runner \\(process ${first.pid}\\)`));
+  assert.equal(readFileSync(join(s.dir, 'work', 'runner.lock'), 'utf8'), String(first.pid));
+  first.kill('SIGTERM');
+  await first.ended;
+});
+
+// The third start: it comes when the second one has read the lock of a runner that is just ending.
+const HOLD = `import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const read = fs.readFileSync;
+const turn = new Int32Array(new SharedArrayBuffer(4));
+fs.readFileSync = (path, ...rest) => {
+  const found = read(path, ...rest);
+  if (String(path).endsWith('runner.lock')) {
+    fs.writeFileSync(process.env.HOME + '/has-read', '');
+    for (let i = 0; i < 2000 && !fs.existsSync(process.env.HOME + '/go'); i++) Atomics.wait(turn, 0, 0, 10);
+  }
+  return found;
+};
+syncBuiltinESMExports();
+`;
+
+test('a third runner can not slip in while the second one looks at the lock of the first', async (t) => {
+  const s = setup(t, [{ hang: true }, { hang: true }]);
+  const { id: task } = s.send();
+  s.mail(['claim', task, '--as', 'relay']);
+  const first = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
+  t.after(() => first.kill('SIGKILL'));
+  const lock = join(s.dir, 'work', 'runner.lock');
+  mkdirSync(join(s.dir, 'work'));
+  writeFileSync(lock, String(first.pid));
+  writeFileSync(join(s.dir, 'hold.mjs'), HOLD);
+  const second = s.start(['--import', join(s.dir, 'hold.mjs')]);
+  await s.until(() => existsSync(join(s.dir, 'has-read')));
+  first.kill('SIGKILL');
+  await new Promise((over) => first.on('close', over));
+  rmSync(lock);
+  const third = s.start();
+  await Promise.race([third.ended, s.until(() => s.calls().length === 1)]);
+  const before = s.calls().length;
+  writeFileSync(join(s.dir, 'go'), '');
+  await Promise.race([second.ended, s.until(() => s.calls().length === before + 1)]);
+  assert.equal(s.calls().length, 1, 'two at once would work in the same folder');
+  assert.equal(readFileSync(lock, 'utf8'), String(before ? third.pid : second.pid));
+});
+
+test('a lock that names another program says which file to delete', (t) => {
+  const s = setup(t, [{ out: done() }]);
+  mkdirSync(join(s.dir, 'work'));
+  writeFileSync(join(s.dir, 'work', 'runner.lock'), String(process.pid));
+  assert.match(s.run().stderr, /If that process is something else, delete .*runner\.lock/);
+});
+
+// A process that ended but was not collected yet still has a number.
+const alive = (pid) => /^[^Z]/.test(spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim());
+const lateOf = (s) => (existsSync(join(s.dir, 'late')) ? readFileSync(join(s.dir, 'late'), 'utf8').split(',').slice(0, -1).map(Number) : []);
+const pidsOf = (s) => JSON.parse(readFileSync(join(s.dir, 'pids.json'), 'utf8'));
+// Stops a runner whose Claude has started two programs, one of them in a process group of its own.
+async function stopped(s, signal) {
+  const runner = s.start();
+  await s.until(() => existsSync(join(s.dir, 'ready')) && readFileSync(join(s.dir, 'ready'), 'utf8') === '..');
+  assert.deepEqual(pidsOf(s).map(alive), [true, true, true]);
+  runner.kill(signal);
+  let end;
+  runner.ended.then((how) => (end = how));
+  await s.until(() => end);
+  assert.equal(end.code, 0, end.stderr);
+}
+
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+  test(`${signal} ends Claude with the programs it started, and the next start goes on in the same folder`, async (t) => {
+    const s = setup(t, [{ write: { 'new.txt': 'half done\n' }, children: true, hang: true }, { out: done() }]);
+    const { id: task } = s.send();
+    await stopped(s, signal);
+    await s.until(() => !pidsOf(s).some(alive));
+    assert.deepEqual(readdirSync(join(s.dir, 'work')), [task], 'the folder stays, the lock goes');
+    assert.equal(s.calls().length, 1, 'no new attempt starts on the way out');
+    s.run();
+    assert.match(s.calls()[1].prompt, /cut off/);
+    assert.equal(s.relay().done, 1);
+    assert.deepEqual(readdirSync(join(s.dir, 'work')), []);
+  });
+}
+
+test('a stop deletes nothing, also when nothing in the folder looks changed', async (t) => {
+  const s = setup(t, [{ children: true, hang: true }]);
+  const { id: task } = s.send();
+  await stopped(s, 'SIGINT');
+  assert.ok(existsSync(join(s.dir, 'work', task, 'README.md')));
+});
+
+test('a stop waits until Claude has ended by itself, then ends what the others started meanwhile', async (t) => {
+  const s = setup(t, [{ children: true, slow: true, hang: true }]);
+  s.send();
+  await stopped(s, 'SIGTERM');
+  assert.ok(existsSync(join(s.dir, 'tidy')));
+  assert.equal(lateOf(s).length, 2);
+  await s.until(() => ![...pidsOf(s), ...lateOf(s)].some(alive));
+});
+
+test('a Claude that does not end is ended by force, with what it starts meanwhile', async (t) => {
+  const s = setup(t, [{ children: true, stubborn: true, hang: true }], { stopSeconds: 1 });
+  s.send();
+  const from = Date.now();
+  await stopped(s, 'SIGTERM');
+  assert.ok(Date.now() - from < 9000, 'after stopSeconds');
+  assert.equal(pidsOf(s).length, 4);
+  await s.until(() => !pidsOf(s).some(alive));
+});
+
+test('Ctrl+C while a finished folder is deleted does not leave half of it', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: done() }]);
+  s.send();
+  // Ctrl+C in a terminal reaches git too. Here it comes when git has deleted the first file.
+  const real = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  mkdirSync(join(s.dir, 'bin'));
+  writeFileSync(join(s.dir, 'bin', 'git'), `#!/bin/sh\ncase "$*" in *"worktree remove"*) for last; do :; done; rm "$last/README.md"; kill -INT $$;; esac\nexec ${real} "$@"\n`);
+  chmodSync(join(s.dir, 'bin', 'git'), 0o755);
+  const res = s.run(`${join(s.dir, 'bin')}:${process.env.PATH}`);
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.relay().done, 1);
+  assert.deepEqual(readdirSync(join(s.dir, 'work')), []);
+});
+
+test('a runner that is killed while it deletes a finished folder does not hand over the missing files as work', async (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: done() }, { out: done() }]);
+  const { id: task } = s.send();
+  // The first file is gone when the end comes.
+  const half = `import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    const real = fs.rmSync;
+    fs.rmSync = (path, how) => {
+      if (how?.recursive && fs.existsSync(path + '/README.md')) {
+        real(path + '/README.md');
+        process.kill(process.pid, 'SIGKILL');
+      }
+      real(path, how);
+    };
+    syncBuiltinESMExports();`;
+  const { signal } = await s.start(['--import', `data:text/javascript,${encodeURIComponent(half)}`]).ended;
+  assert.equal(signal, 'SIGKILL');
+  assert.ok(!existsSync(join(s.dir, 'work', task)), 'half a folder under the name of the task');
+  const res = s.run();
+  assert.equal(res.status, 0, res.stderr);
+  assert.doesNotMatch(s.calls()[1].prompt, /cut off/);
+  assert.equal(s.git(join(s.dir, 'repo'), 'show', `task/${task}:README.md`), 'hello');
+  assert.equal(s.relay().done, 1);
+  assert.deepEqual(readdirSync(join(s.dir, 'work')), []);
 });

@@ -7,12 +7,12 @@
 // checks, so "tests pass" is never a claim of the model. Finished work leaves as a git bundle in the
 // outbox. The runner holds no key that can push: publishing belongs to another program under
 // another OS user, so nothing the model does here can reach that key.
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { askClaude } from './lib/claude.mjs';
 import { ID, hasSecret, writeAtomic } from './lib/files.mjs';
-import { DIFF, baseRef, cleanEnv, fence, findForbidden, git, loadConfig, mail, mustGit, oneLine, run, sleep, tail } from './lib/proc.mjs';
+import { DIFF, baseRef, cleanEnv, fence, findForbidden, git, loadConfig, mail, mustGit, oneLine, run, sleep, stopOnSignal, tail } from './lib/proc.mjs';
 
 const DEFAULTS = {
   base: 'main',
@@ -27,6 +27,7 @@ const DEFAULTS = {
   pollSeconds: 60,
   retrySeconds: 300,
   maxRetrySeconds: 3600,
+  stopSeconds: 10,
 };
 const REQUIRED = ['agent', 'mail', 'repo', 'work', 'outbox', 'reportTo'];
 
@@ -61,8 +62,13 @@ function prepareWorktree(config, thread) {
 }
 
 function dropWorktree(config, tree) {
-  git(config.repo, ['worktree', 'remove', '--force', tree.path]);
-  rmSync(tree.path, { recursive: true, force: true });
+  // Not with "git worktree remove": Ctrl+C would end that in the middle, and the next start would take the
+  // missing files for work. Under its new name nobody takes it for work, whatever ends this program meanwhile.
+  const old = `${tree.path}.old`;
+  rmSync(old, { recursive: true, force: true });
+  if (existsSync(tree.path)) renameSync(tree.path, old);
+  rmSync(old, { recursive: true, force: true });
+  git(config.repo, ['worktree', 'prune']);
 }
 
 function commitAll(tree, title) {
@@ -218,23 +224,39 @@ function nextMessage(config) {
   return { msg: work.find((m) => m.state === 'claimed') ?? work[0] };
 }
 
+function isAlive(pid) {
+  try {
+    return pid > 0 && pid !== process.pid && process.kill(pid, 0);
+  } catch (err) {
+    // It runs, but as another user.
+    return err.code === 'EPERM';
+  }
+}
+
 // One runner per agent. The lock names a process, so one left by a power cut is not in the way.
 function lock(config) {
   mkdirSync(config.work, { recursive: true });
   const path = join(config.work, 'runner.lock');
-  if (existsSync(path)) {
-    const pid = Number(readFileSync(path, 'utf8'));
-    try {
-      process.kill(pid, 0);
-      if (pid && pid !== process.pid) throw new Error(`another runner (process ${pid}) uses ${config.work}`);
-    } catch (err) {
-      if (err.code !== 'ESRCH' && err.code !== 'ERR_INVALID_ARG_TYPE') throw err;
-    }
-    rmSync(path, { force: true });
+  // Only one start at a time may look at the lock and take it. Otherwise a slower one could delete the new lock
+  // of a faster one.
+  const starting = join(config.work, 'runner.starting');
+  try {
+    closeSync(openSync(starting, 'wx'));
+  } catch (err) {
+    throw err.code === 'EEXIST' ? new Error(`another runner is just starting in ${config.work}. If none is, delete ${starting}`) : err;
   }
-  const fd = openSync(path, 'wx');
-  writeSync(fd, String(process.pid));
-  closeSync(fd);
+  try {
+    let pid = 0;
+    try {
+      pid = Number(readFileSync(path, 'utf8'));
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+    if (isAlive(pid)) throw new Error(`another runner (process ${pid}) uses ${config.work}. If that process is something else, delete ${path}`);
+    writeAtomic(path, String(process.pid));
+  } finally {
+    rmSync(starting, { force: true });
+  }
   process.on('exit', () => rmSync(path, { force: true }));
 }
 
@@ -242,8 +264,8 @@ async function main() {
   const { values } = parseArgs({ options: { config: { type: 'string' }, once: { type: 'boolean' } } });
   if (!values.config) throw new Error('usage: loop-run --config loop.run.json [--once]');
   const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['mail', 'repo', 'work', 'outbox'] });
+  stopOnSignal(config);
   lock(config);
-  for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => process.exit(0));
   for (;;) {
     const { stopped, msg } = nextMessage(config);
     if (msg) {
