@@ -12,7 +12,7 @@ import { parseArgs } from 'node:util';
 import { askClaude } from './lib/claude.mjs';
 import { hasSecret, writeAtomic } from './lib/files.mjs';
 import { OUTBOX_DEFAULTS, collect, inspect, meetingPoint, unpack } from './lib/outbox.mjs';
-import { DIFF, baseRef, fence, findForbidden, git, loadConfig, mustGit, sleep } from './lib/proc.mjs';
+import { DIFF, baseRef, fence, findForbidden, git, loadConfig, mustGit, sleep, stopOnSignal } from './lib/proc.mjs';
 
 const DEFAULTS = {
   ...OUTBOX_DEFAULTS,
@@ -24,6 +24,7 @@ const DEFAULTS = {
   maxDiffLines: 1500,
   maxDiffKb: 300,
   pollSeconds: 60,
+  stopSeconds: 10,
 };
 const REQUIRED = ['outbox', 'verdicts', 'repo', 'work'];
 
@@ -152,6 +153,7 @@ async function main() {
   if (!values.config) throw new Error('usage: loop-review --config loop.review.json [--once]');
   const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['outbox', 'verdicts', 'repo', 'work'] });
   mkdirSync(config.work, { recursive: true });
+  stopOnSignal(config);
   const seen = new Map();
   for (;;) {
     const failures = await pass(config, seen);

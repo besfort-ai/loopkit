@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -796,6 +796,48 @@ test('the reviewer reads only, without the settings of the branch, and once per 
   rmSync(s.at('review-call.json'));
   await s.review();
   assert.ok(!existsSync(s.at('review-call.json')));
+});
+
+// A process that ended but was not collected yet still has a number.
+const alive = (pid) => /^[^Z]/.test(spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim());
+
+test('a stop of the reviewer ends Claude with the programs it started, and the next start reviews again', async (t) => {
+  const s = await setup(t);
+  s.handOver({ 'app.txt': 'two\n' });
+  // Starts two programs, one in a process group of its own, says which run, and then never answers.
+  writeFileSync(s.at('claude.mjs'), `#!/usr/bin/env node
+import { spawn } from 'node:child_process';
+import { renameSync, writeFileSync } from 'node:fs';
+const start = (detached) => spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached }).pid;
+writeFileSync('notes.txt', 'x');
+writeFileSync(process.env.HOME + '/pids.tmp', JSON.stringify([process.pid, start(false), start(true)]));
+renameSync(process.env.HOME + '/pids.tmp', process.env.HOME + '/pids.json');
+setInterval(() => {}, 1000);
+`);
+  chmodSync(s.at('claude.mjs'), 0o755);
+  const reviewer = spawn(process.execPath, [join(scripts, 'loop-review.mjs'), '--config', s.at('review.json'), '--once'], { env: { PATH: process.env.PATH, HOME: s.at() }, stdio: 'ignore' });
+  let code;
+  reviewer.on('close', (how) => (code = how));
+  const until = async (ready) => {
+    for (const end = Date.now() + 20_000; !ready(); ) {
+      if (Date.now() > end) throw new Error('waited too long');
+      await new Promise((over) => setTimeout(over, 20));
+    }
+  };
+  await until(() => existsSync(s.at('pids.json')));
+  const pids = JSON.parse(readFileSync(s.at('pids.json'), 'utf8'));
+  t.after(() => [reviewer.pid, ...pids].filter(alive).forEach((pid) => process.kill(pid, 'SIGKILL')));
+  assert.deepEqual(pids.map(alive), [true, true, true]);
+  reviewer.kill('SIGINT');
+  await until(() => code !== undefined);
+  assert.equal(code, 0);
+  await until(() => !pids.some(alive));
+  assert.ok(existsSync(s.at('revwork', s.id, 'notes.txt')), 'a stop deletes nothing');
+  assert.ok(!existsSync(s.at('verdicts', `${s.id}.json`)), 'a stop is no verdict');
+  s.claude(yes);
+  const res = await s.review();
+  assert.equal(JSON.parse(readFileSync(s.at('verdicts', `${s.id}.json`), 'utf8')).approve, true, res.stderr);
+  assert.ok(!existsSync(s.at('revwork', s.id)));
 });
 
 test('a change that is too big to review is refused without asking the model', async (t) => {
