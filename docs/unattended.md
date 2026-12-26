@@ -50,7 +50,11 @@ It refuses a change that touches `protectedPaths` (names that count in every fol
 
 What it pushes is one new commit with the reviewed files, title and summary. The builder's own commits and their messages stay on the machine. A yes ends when `main` changes one of the same files before the change is merged.
 
-It merges a pull request itself, once at least one workflow succeeded, none failed and GitHub's own rules allow it. Commits it didn't push are never merged.
+It merges a pull request itself, once every required check succeeded, no workflow failed and GitHub's own rules allow it. Commits it didn't push are never merged.
+
+Which checks are required comes from the rules of the branch on GitHub. `requiredChecks` adds more by name, for example `["test", "Analyze (javascript-typescript)"]`. Name every check there that GitHub doesn't require itself, because one that hasn't started yet can't be noticed otherwise. A required check that is missing, still running, skipped, cancelled or neutral holds the merge back. So does a branch without any required check, and rules that can't be read.
+
+A check that isn't a job of a GitHub Actions workflow needs a token that can also read checks and commit statuses. GitHub doesn't offer the permission for checks on fine-grained personal tokens. The token of a GitHub App can have it. With a token that can't read them, such a check counts as missing.
 
 ## Stop
 

@@ -10,15 +10,19 @@ import test from 'node:test';
 
 const scripts = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts');
 
-// Just enough of GitHub: pull requests, workflow runs, merging. "origin" is a bare repo on disk.
+const requires = (...names) => ({ type: 'required_status_checks', parameters: { required_status_checks: names.map((context) => ({ context })) } });
+
+// Just enough of GitHub: pull requests, workflow runs, rules, merging. "origin" is a bare repo on disk.
 async function fakeGitHub(t, origin) {
-  const hub = { pulls: [], runs: [], merges: [] };
+  const hub = { pulls: [], runs: [], merges: [], rules: [requires('tests')], protection: { enabled: false }, checks: [], statuses: [] };
   const head = (ref) => execFileSync('git', ['rev-parse', `refs/heads/${ref}`], { cwd: origin, encoding: 'utf8' }).trim();
   const server = createServer(async (req, res) => {
     let raw = '';
     for await (const chunk of req) raw += chunk;
     const body = raw ? JSON.parse(raw) : null;
     const { pathname: path, searchParams: query } = new URL(req.url, 'http://x');
+    const page = (list) => list.slice((Number(query.get('page') ?? 1) - 1) * Number(query.get('per_page') ?? 30)).slice(0, Number(query.get('per_page') ?? 30));
+    const wrap = (key, list) => ({ total_count: hub.total ?? list.length, [key]: page(list) });
     const send = (data, status = 200) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(data));
     if (req.headers.authorization !== 'Bearer tok') return send({ message: 'no' }, 401);
     const fresh = (pr) => ({ ...pr, head: { ...pr.head, sha: head(pr.head.ref) } });
@@ -41,8 +45,12 @@ async function fakeGitHub(t, origin) {
     if (pr && req.method === 'PATCH' && hub.down) return send({ message: 'down' }, 502);
     if (pr && req.method === 'PATCH') Object.assign(pr, body);
     if (pr) return send(fresh(pr));
-    if (path.endsWith('/jobs')) return send({ jobs: [{ name: 'tests', conclusion: 'failure', steps: [{ name: 'go test', conclusion: 'failure' }] }] });
-    if (path === '/repos/o/r/actions/runs') return send({ workflow_runs: hub.runs.filter((r) => r.head_sha === query.get('head_sha')) });
+    if (path === '/repos/o/r/rules/branches/main') return hub.rules ? send(page(hub.rules)) : send({ message: 'Resource not accessible' }, 403);
+    if (path === '/repos/o/r/branches/main') return send({ name: 'main', protection: hub.protection });
+    if (path.endsWith('/check-runs')) return hub.checks ? send(wrap('check_runs', hub.checks)) : send({ message: 'Resource not accessible' }, 403);
+    if (path.endsWith('/status')) return hub.statuses ? send(wrap('statuses', hub.statuses)) : send({ message: 'Resource not accessible' }, 403);
+    if (path.endsWith('/jobs')) return send(wrap('jobs', hub.runs.find((r) => path.includes(`/runs/${r.id}/`)).jobs));
+    if (path === '/repos/o/r/actions/runs') return send(wrap('workflow_runs', hub.runs.filter((r) => r.head_sha === query.get('head_sha'))));
     return send({ message: 'not found' }, 404);
   });
   await new Promise((ready) => server.listen(0, '127.0.0.1', ready));
@@ -50,9 +58,10 @@ async function fakeGitHub(t, origin) {
   hub.api = `http://127.0.0.1:${server.address().port}`;
   hub.head = head;
   // The workflows of a branch finished like this.
-  hub.finish = (branch, conclusion, state = conclusion === 'success' ? 'clean' : 'blocked') => {
+  hub.finish = (branch, conclusion, state = conclusion === 'success' ? 'clean' : 'blocked', job = conclusion) => {
     hub.runs = hub.runs.filter((r) => r.head_sha !== head(branch));
-    hub.runs.push({ id: 5, name: 'ci', head_sha: head(branch), status: conclusion ? 'completed' : 'in_progress', conclusion, html_url: 'http://x/log' });
+    const jobs = [{ name: 'tests', status: job ? 'completed' : 'in_progress', conclusion: job, steps: [{ name: 'go test', conclusion: job }] }];
+    hub.runs.push({ id: 5, name: 'ci', head_sha: head(branch), status: conclusion ? 'completed' : 'in_progress', conclusion, html_url: 'http://x/log', jobs });
     hub.pulls.at(-1).mergeable_state = state;
   };
   return hub;
@@ -577,6 +586,160 @@ test('a failed workflow comes back to the builder once, by the names of its step
   assert.equal(fixes.length, 1);
   assert.match(fixes[0].body, /ci failed \(tests \/ go test\)\. See http:\/\/x\/log/);
   assert.equal(s.hub.merges.length, 0);
+});
+
+const note = (s) => JSON.parse(readFileSync(s.at('mail', 'status', 'github.json'), 'utf8')).note;
+
+test('a check that has not started yet holds the merge back, also when GitHub would allow it', async (t) => {
+  const s = await setup(t, { requiredChecks: ['scan'] });
+  await s.good({ 'app.txt': 'two\n' });
+  s.hub.finish(s.branch, 'success');
+  await s.publish();
+  assert.equal(s.hub.merges.length, 0);
+  assert.match(note(s), /scan is missing/);
+  const scan = { id: 6, name: 'scan', head_sha: s.hub.head(s.branch), status: 'completed', conclusion: 'success', jobs: [{ name: 'scan', status: 'completed', conclusion: 'success' }] };
+  s.hub.runs.push(scan);
+  await s.publish();
+  assert.equal(s.hub.merges.length, 1);
+});
+
+for (const [name, job, reason] of [['skipped', 'skipped', /tests is skipped/], ['cancelled', 'cancelled', /tests is cancelled/], ['neutral', 'neutral', /tests is neutral/], ['running', null, /tests is in_progress/]]) {
+  test(`a required check that is ${name} is not green`, async (t) => {
+    const s = await setup(t);
+    await s.good({ 'app.txt': 'two\n' });
+    s.hub.finish(s.branch, 'success', 'clean', job);
+    await s.publish();
+    await s.publish();
+    assert.equal(s.hub.merges.length, 0);
+    assert.match(note(s), reason);
+    assert.equal(s.inbox('lead').length, job ? 1 : 0, 'the lead hears once about what will not change by itself');
+    s.hub.finish(s.branch, 'success');
+    await s.publish();
+    assert.equal(s.hub.merges.length, 1);
+  });
+}
+
+test('without any required check nothing is merged, and the lead hears why once', async (t) => {
+  const s = await setup(t);
+  s.hub.rules = [];
+  await s.good({ 'app.txt': 'two\n' });
+  s.hub.finish(s.branch, 'success');
+  await s.publish();
+  await s.publish();
+  assert.equal(s.hub.merges.length, 0);
+  assert.deepEqual(s.inbox('lead').map((m) => m.subject), ['Not merged: Change the app']);
+  assert.match(s.inbox('lead')[0].body, /no check is required by name for main/);
+});
+
+test('rules that can not be read stop the merge', async (t) => {
+  const s = await setup(t, { requiredChecks: ['tests'] });
+  s.hub.rules = null;
+  await s.good({ 'app.txt': 'two\n' });
+  s.hub.finish(s.branch, 'success');
+  const res = await s.publish();
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /rules\/branches\/main.*403/);
+  assert.equal(s.hub.merges.length, 0);
+});
+
+test('checks of other apps, commit statuses and the older branch protection count too', async (t) => {
+  const s = await setup(t);
+  s.hub.rules = [requires('scan')];
+  s.hub.protection = { enabled: true, required_status_checks: { enforcement_level: 'everyone', contexts: ['deploy'] } };
+  s.hub.statuses = [{ context: 'deploy', state: 'pending' }];
+  s.hub.checks = null;
+  await s.good({ 'app.txt': 'two\n' });
+  s.hub.finish(s.branch, 'success');
+  await s.publish();
+  assert.equal(s.hub.merges.length, 0, 'checks that can not be read are not green');
+  s.hub.checks = [{ name: 'scan', status: 'completed', conclusion: 'success' }];
+  await s.publish();
+  assert.equal(s.hub.merges.length, 0);
+  assert.match(note(s), /deploy is pending/);
+  s.hub.statuses = [{ context: 'deploy', state: 'success' }];
+  await s.publish();
+  assert.equal(s.hub.merges.length, 1);
+});
+
+const job = (name, conclusion) => ({ name, status: conclusion ? 'completed' : 'in_progress', conclusion });
+const many = (count, make) => Array.from({ length: count }, (_, i) => make(i));
+// A pull request with green tests that GitHub would let in. "change" makes one thing about it different.
+async function ready(t, change, extra) {
+  const s = await setup(t, extra);
+  await s.good({ 'app.txt': 'two\n' });
+  s.hub.finish(s.branch, 'success');
+  change(s.hub, s.hub.runs.at(-1));
+  const res = await s.publish();
+  return { ...s, res };
+}
+
+test('a missing check is named, also when the token may not read the checks of other apps', async (t) => {
+  const s = await ready(t, (hub) => Object.assign(hub, { checks: null, statuses: null }), { requiredChecks: ['scan'] });
+  assert.equal(s.res.status, 0, s.res.stderr);
+  assert.equal(s.hub.merges.length, 0);
+  assert.match(note(s), /scan is missing \(this token can't read the checks of other apps\)/);
+  assert.equal(s.inbox('lead').length, 0, 'it can still start');
+});
+
+test('the lead hears about a skipped check, also when another one is missing', async (t) => {
+  const s = await ready(t, (hub, run) => {
+    hub.checks = null;
+    run.jobs = [job('tests', 'skipped')];
+  }, { requiredChecks: ['scan'] });
+  await s.publish();
+  assert.equal(s.hub.merges.length, 0);
+  assert.equal(s.inbox('lead').length, 1);
+  assert.match(s.inbox('lead')[0].body, /waits because tests is skipped\./);
+});
+
+for (const [name, conclusion] of [['skipped', 'skipped'], ['red', 'failure'], ['running', null]]) {
+  test(`of two checks with the same name both count, here one is ${name}`, async (t) => {
+    const s = await ready(t, (hub, run) => hub.runs.push({ ...run, id: 6, jobs: [job('tests', conclusion)] }));
+    assert.equal(s.hub.merges.length, 0);
+    assert.match(note(s), /tests is (skipped|failure|in_progress)/);
+  });
+}
+
+const longLists = {
+  'a skipped job of the same name': (hub, run) => (run.jobs = [job('tests', 'success'), ...many(118, (i) => job(`j${i}`, 'success')), job('tests', 'skipped')]),
+  'the rule for a check that is missing': (hub) => (hub.rules = [...many(100, () => requires('tests')), requires('scan')]),
+  'a red workflow': (hub, run) => hub.runs.push(...many(129, (i) => ({ ...run, id: 10 + i, jobs: [], conclusion: i === 128 ? 'failure' : 'success' }))),
+  'a red check of another app': (hub) => {
+    hub.rules = [requires('scan')];
+    hub.checks = [job('scan', 'success'), ...many(118, (i) => job(`c${i}`, 'success')), job('scan', 'failure')];
+  },
+  'a red commit status': (hub) => {
+    hub.rules = [requires('scan')];
+    hub.checks = [job('scan', 'success')];
+    hub.statuses = [...many(119, (i) => ({ context: `s${i}`, state: 'success' })), { context: 'scan', state: 'failure' }];
+  },
+};
+for (const [name, change] of Object.entries(longLists)) {
+  test(`${name} on the second page holds the merge back`, async (t) => {
+    const s = await ready(t, change);
+    assert.equal(s.hub.merges.length, 0);
+  });
+}
+
+test('a green check on the second page counts', async (t) => {
+  const s = await ready(t, (hub, run) => (run.jobs = [...many(119, (i) => job(`j${i}`, 'success')), job('tests', 'success')]));
+  assert.equal(s.hub.merges.length, 1, s.res.stderr);
+});
+
+test('a list that does not come to its end stops the merge', async (t) => {
+  const s = await ready(t, (hub) => (hub.total = 500));
+  assert.equal(s.res.status, 1);
+  assert.match(s.res.stderr, /1 of 500 entries came/);
+  assert.equal(s.hub.merges.length, 0);
+});
+
+test('requiredChecks that is not a list of names is refused at the start', async (t) => {
+  for (const requiredChecks of ['tests', [1], [''], null]) {
+    const s = await setup(t, { requiredChecks });
+    const res = await s.publish();
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /requiredChecks in .* has to be a list of names/);
+  }
 });
 
 test('commits that somebody else pushed to the branch are not merged', async (t) => {

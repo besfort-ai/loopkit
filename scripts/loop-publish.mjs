@@ -6,7 +6,7 @@
 // Run it as its own OS user. It is the only program with a token that can push, and it treats the
 // outbox as untrusted: it checks every bundle again before anything becomes public. Nothing leaves
 // without a yes from loop-review for exactly these commits, this title and this summary. It merges
-// when every workflow is green and GitHub allows it. Otherwise it sends the work back to the builder.
+// when every required check is there and green and GitHub allows it. Otherwise it sends the work back to the builder.
 // The builder's own commits stay on the machine: what goes out is one new commit with the reviewed files.
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -16,7 +16,7 @@ import { github } from './lib/github.mjs';
 import { OUTBOX_DEFAULTS, collect, fetchBase, inspect, isOutdated, meetingPoint, readRegular, unpack } from './lib/outbox.mjs';
 import { git, loadConfig, mail, mustGit, oneLine, sleep, tail } from './lib/proc.mjs';
 
-const DEFAULTS = { ...OUTBOX_DEFAULTS, pollSeconds: 60 };
+const DEFAULTS = { ...OUTBOX_DEFAULTS, requiredChecks: [], pollSeconds: 60 };
 const REQUIRED = ['agent', 'builder', 'reportTo', 'mail', 'outbox', 'verdicts', 'repo', 'state', 'slug', 'tokenFile'];
 const MAX_VERDICT = 256 * 1024;
 
@@ -109,10 +109,54 @@ async function publish(config, gh, file) {
 
 // Only the names of the failed steps. The output of a run could carry instructions.
 async function describe(gh, run) {
-  const { jobs } = await gh.rest('GET', `/actions/runs/${run.id}/jobs?per_page=100`);
+  const jobs = await gh.list(`/actions/runs/${run.id}/jobs`, 'jobs');
   const failed = jobs.filter((job) => !['success', 'skipped', 'neutral'].includes(job.conclusion));
   const where = failed.map((job) => [job.name, job.steps?.find((step) => step.conclusion === 'failure')?.name].filter(Boolean).join(' / '));
   return `${run.name} failed (${where.join(', ')}). See ${run.html_url}`;
+}
+
+// The names of the checks a merge needs: from the rulesets, the older branch protection and the settings.
+async function requiredChecks(config, gh) {
+  const base = encodeURIComponent(config.base);
+  const rules = await gh.list(`/rules/branches/${base}`);
+  const { protection } = await gh.rest('GET', `/branches/${base}`);
+  const inRules = rules.filter((rule) => rule.type === 'required_status_checks').flatMap((rule) => rule.parameters.required_status_checks);
+  return [...new Set([...inRules.map((check) => check.context), ...(protection?.required_status_checks?.contexts ?? []), ...config.requiredChecks])];
+}
+
+// Says which required checks are not green, or nothing. A check that has not started is in no list, so this goes
+// by the names that have to be there. "stuck" names what waiting alone doesn't change.
+async function notGreen(config, gh, sha, runs) {
+  const names = await requiredChecks(config, gh);
+  if (!names.length) {
+    const why = `no check is required by name for ${config.base}. Add a rule for it on GitHub, or name the checks in requiredChecks`;
+    return { why, stuck: why };
+  }
+  const found = [];
+  const add = (name, state, final) => found.push({ name, state, final });
+  const addAll = (checks) => checks.forEach((check) => add(check.name, check.conclusion ?? check.status, check.status === 'completed'));
+  for (const run of runs) addAll(await gh.list(`/actions/runs/${run.id}/jobs`, 'jobs'));
+  let unread = '';
+  // Only for what isn't a job of a workflow. Not every token may read these two, and then the name stays missing.
+  const readOthers = async (path, key, use) => {
+    try {
+      use(await gh.list(path, key));
+    } catch (err) {
+      if (err.status !== 403 && err.status !== 404) throw err;
+      unread = " (this token can't read the checks of other apps)";
+    }
+  };
+  if (names.some((name) => !found.some((check) => check.name === name))) {
+    await readOthers(`/commits/${sha}/check-runs`, 'check_runs', addAll);
+    await readOthers(`/commits/${sha}/status`, 'statuses', (all) => all.forEach(({ context, state }) => add(context, state, state !== 'pending')));
+  }
+  // Two workflows can hold a check of the same name. Then all of them have to be green.
+  const open = names.flatMap((name) => {
+    const same = found.filter((check) => check.name === name);
+    return same.length ? same.filter((check) => check.state !== 'success') : [{ name, state: `missing${unread}`, final: false }];
+  });
+  const say = (checks) => [...new Set(checks.map((check) => `${check.name} is ${check.state}`))].join(', ');
+  return open.length ? { why: say(open), stuck: say(open.filter((check) => check.final)) } : null;
 }
 
 async function follow(config, gh, pr) {
@@ -130,7 +174,7 @@ async function follow(config, gh, pr) {
     sentBack();
     return '';
   }
-  const { workflow_runs: runs } = await gh.rest('GET', `/actions/runs?head_sha=${pr.sha}&per_page=100`);
+  const runs = await gh.list(`/actions/runs?head_sha=${pr.sha}`, 'workflow_runs');
   const failed = runs.filter((run) => run.status === 'completed' && ['failure', 'timed_out', 'startup_failure'].includes(run.conclusion));
   const why = [];
   if (now.mergeable_state === 'dirty') why.push(`${config.base} moved on and the branch has conflicts now.`);
@@ -145,9 +189,18 @@ async function follow(config, gh, pr) {
     sentBack();
     return '';
   }
-  // The rules of the repository decide too. This only makes sure that a missing rule doesn't mean no tests.
+  // The rules of the repository decide too. This and the names below make sure that a missing rule doesn't mean no tests.
   const green = runs.some((run) => run.conclusion === 'success') && runs.every((run) => run.status === 'completed' && ['success', 'skipped', 'neutral'].includes(run.conclusion));
   if (!green || now.mergeable_state !== 'clean') return `pull request ${pr.number} (${now.mergeable_state})`;
+  const open = await notGreen(config, gh, pr.sha, runs);
+  if (open) {
+    // Once, and it stays in view: the merge follows as soon as the check or the rules are put right.
+    if (open.stuck && pr.told !== open.stuck) {
+      tell(config, config.reportTo, 'result', pr.id, `Not merged: ${pr.title}`, `${now.html_url} waits because ${open.stuck}.`);
+      save(config, { ...pr, told: open.stuck });
+    }
+    return `pull request ${pr.number}: ${open.why}`;
+  }
   fetchBase(config);
   if (isOutdated(config, pr.sha, pr)) {
     askForUpdate(config, pr);
@@ -194,6 +247,10 @@ async function main() {
   const { values } = parseArgs({ options: { config: { type: 'string' }, once: { type: 'boolean' } } });
   if (!values.config) throw new Error('usage: loop-publish --config loop.publish.json [--once]');
   const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['mail', 'outbox', 'verdicts', 'repo', 'state', 'tokenFile'] });
+  const names = config.requiredChecks;
+  if (!Array.isArray(names) || !names.every((name) => typeof name === 'string' && name.trim())) {
+    throw new Error(`requiredChecks in ${values.config} has to be a list of names, for example ["test"]`);
+  }
   for (const dir of ['handled', 'closed']) mkdirSync(join(config.state, dir), { recursive: true });
   const gh = github(config);
   for (;;) {

@@ -2,11 +2,13 @@
 import { readFileSync } from 'node:fs';
 
 const API = 'https://api.github.com';
+const PER_PAGE = 100;
+const MAX_PAGES = 50;
 
 export function github(config) {
   // Read each time, so a renewed token works without a restart.
   const token = () => readFileSync(config.tokenFile, 'utf8').trim();
-  return {
+  const gh = {
     async rest(method, path, body) {
       const res = await fetch(`${config.api ?? API}/repos/${config.slug}${path}`, {
         method,
@@ -20,8 +22,23 @@ export function github(config) {
         signal: AbortSignal.timeout(60_000),
       });
       const text = await res.text();
-      if (!res.ok) throw new Error(`GitHub ${method} ${path}: ${res.status} ${text.slice(0, 300)}`);
+      if (!res.ok) throw Object.assign(new Error(`GitHub ${method} ${path}: ${res.status} ${text.slice(0, 300)}`), { status: res.status });
       return text ? JSON.parse(text) : null;
+    },
+    // Every page of a list, or an error. Half a list must never pass as the whole one. "key" names the list
+    // where GitHub wraps it in an object.
+    async list(path, key) {
+      const all = [];
+      for (let page = 1; page <= MAX_PAGES; page++) {
+        const data = await gh.rest('GET', `${path}${path.includes('?') ? '&' : '?'}per_page=${PER_PAGE}&page=${page}`);
+        const items = key ? data?.[key] : data;
+        if (!Array.isArray(items)) throw new Error(`GitHub GET ${path}: no list in the answer`);
+        all.push(...items);
+        if (items.length >= PER_PAGE) continue;
+        if (all.length < (data.total_count ?? 0)) throw new Error(`GitHub GET ${path}: ${all.length} of ${data.total_count} entries came`);
+        return all;
+      }
+      throw new Error(`GitHub GET ${path}: more than ${MAX_PAGES} pages`);
     },
     // Through the environment, because arguments are visible to every user of the machine.
     gitEnv() {
@@ -29,4 +46,5 @@ export function github(config) {
       return { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.extraHeader', GIT_CONFIG_VALUE_0: `Authorization: Basic ${basic}` };
     },
   };
+  return gh;
 }
