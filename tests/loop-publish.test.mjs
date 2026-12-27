@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import test from 'node:test';
 
 const scripts = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts');
+const TEST = 'one\ntwo\nthree\nfour\nok\n';
 
 const requires = (...names) => ({ type: 'required_status_checks', parameters: { required_status_checks: names.map((context) => ({ context })) } });
 
@@ -76,7 +77,7 @@ async function setup(t, extra = {}) {
   mkdirSync(at('seed', '.github'));
   git('seed', 'init', '-q', '-b', 'main');
   writeFileSync(at('seed', 'app.txt'), 'one\n');
-  writeFileSync(at('seed', 'tests', 'app.test.js'), 'ok\n');
+  writeFileSync(at('seed', 'tests', 'app.test.js'), TEST);
   writeFileSync(at('seed', '.github', 'ci.yml'), 'on: push\n');
   git('seed', 'add', '-A');
   git('seed', 'commit', '-qm', 'first');
@@ -756,6 +757,11 @@ test('commits that somebody else pushed to the branch are not merged', async (t)
 const refusals = {
   'a changed workflow': [{ '.github/ci.yml': 'on: never\n' }, {}, /protected files/],
   'a removed test': [{ 'tests/app.test.js': null }, {}, /removes tests/],
+  'a test moved to where nothing runs it': [{ 'tests/app.test.js': null, 'app.test.js': TEST }, {}, /removes tests/],
+  'a test with an ending that nothing runs': [{ 'tests/app.test.js': null, 'tests/app.test.txt': TEST }, {}, /removes tests/],
+  'a test that is no longer called one': [{ 'tests/app.test.js': null, 'tests/app.js': TEST }, {}, /removes tests/],
+  'a test that the runner leaves out': [{ 'tests/app.test.js': null, 'tests/_app.test.js': TEST }, {}, /removes tests/],
+  'a test moved without one of its lines': [{ 'tests/app.test.js': null, 'tests/b.test.js': TEST.replace('four\n', '') }, {}, /removes tests/],
   'a secret': [{ 'app.txt': `ghp_${'a'.repeat(36)}\n` }, {}, /secret/],
   'an internal code in the text': [{ 'app.txt': 'cloud path (PROJ-12)\n' }, {}, /internal notes \(PROJ-12\)/],
   'a text that switches the tests off': [{ 'app.txt': 'two\n' }, { title: 'Change the app [skip ci]' }, /skip the tests/],
@@ -772,6 +778,13 @@ for (const [name, [files, options, reason]] of Object.entries(refusals)) {
     assert.match(s.inbox('lead')[0].body, reason);
   });
 }
+
+test('a test may move when all of its lines are still there', async (t) => {
+  const s = await setup(t);
+  await s.good({ 'tests/app.test.js': null, 'tests/a-app.test.js': `why\n${TEST}` });
+  await s.publish();
+  assert.equal(s.hub.pulls.length, 1);
+});
 
 test('approve = true with a blocking finding is still a refusal', async (t) => {
   const s = await setup(t);

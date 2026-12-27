@@ -2,7 +2,7 @@
 // so the reviewer and the publisher each work on their own copy and compare its digest.
 import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { ID, hasSecret } from './files.mjs';
 import { DIFF, baseRef, findForbidden, git, mustGit, oneLine } from './proc.mjs';
 
@@ -117,7 +117,13 @@ export function inspect(config, note, sha) {
   const entries = mustGit(config.repo, [...DIFF, '--raw', '--no-renames', '-z', start, sha, '--']).split('\0');
   const pointers = entries.filter((_, i) => i % 2 && /^:\d+ (120000|160000) /.test(entries[i - 1]));
   if (pointers.length) return `it adds links or submodules (${pointers.join(', ')}), and those lead to files the review can't see`;
-  const removed = files('D').filter((file) => new RegExp(config.testPattern).test(file));
+  const isTest = (file) => new RegExp(config.testPattern).test(file);
+  // A test may get another name in its folder, when every line of it is still there. With --numstat, that is "<added> 0 <nothing>", the old path and the new one.
+  const counts = mustGit(config.repo, [...DIFF, '--numstat', '--find-renames', '-z', start, sha, '--']).split('\0');
+  // The parts of a name by which a test is found, or left out: test_x.py, x_test.go, x.test.js, _x and .x.
+  const place = (file) => [dirname(file), ...(basename(file).match(/^(test_|[._])|([._]test)?\.[^.]*$/g) ?? [])].join('\n');
+  const moved = counts.flatMap((entry, i) => (/^\d+\t0\t$/.test(entry) && isTest(counts[i + 2]) && !counts[i + 1].includes('\ufffd') && place(counts[i + 1]) === place(counts[i + 2]) ? [counts[i + 1]] : []));
+  const removed = files('D').filter((file) => isTest(file) && !moved.includes(file));
   if (removed.length) return `it removes tests (${removed.join(', ')})`;
   if (SKIPS_TESTS.test(`${note.title}\n${note.summary}`)) return 'its text tells GitHub to skip the tests';
   const diff = mustGit(config.repo, [...DIFF, '--unified=0', start, sha, '--']);
