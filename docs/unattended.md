@@ -1,6 +1,6 @@
 # Running agents unattended
 
-Four small programs, plain Node.js 22 or newer, no dependencies. Each has one job and only the keys for that job.
+Four small programs, plain Node.js 26 or newer, no dependencies. Each has one job and only the keys for that job.
 
 ```text
 lead ──task──▶ mailbox ──▶ loop-run ──bundle──▶ loop-review ──verdict──▶ loop-publish ──▶ pull request ──▶ merged
