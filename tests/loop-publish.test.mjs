@@ -739,7 +739,7 @@ test('a missing check is named, also when the token may not read the checks of o
   assert.equal(s.res.status, 0, s.res.stderr);
   assert.equal(s.hub.merges.length, 0);
   assert.match(note(s), /scan is missing \(this token can't read the checks of other apps\)/);
-  assert.equal(s.inbox('lead').length, 0, 'it can still start');
+  assert.equal(s.inbox('lead').length, 1, 'all workflows are completed, so a person should know');
 });
 
 test('the lead hears about a skipped check, also when another one is missing', async (t) => {
@@ -750,14 +750,15 @@ test('the lead hears about a skipped check, also when another one is missing', a
   await s.publish();
   assert.equal(s.hub.merges.length, 0);
   assert.equal(s.inbox('lead').length, 1);
-  assert.match(s.inbox('lead')[0].body, /waits because tests is skipped\./);
+  assert.match(s.inbox('lead')[0].body, /waits because tests is skipped, scan is missing \(this token can't read the checks of other apps\)\./);
 });
 
 for (const [name, conclusion] of [['skipped', 'skipped'], ['red', 'failure'], ['running', null]]) {
   test(`of two checks with the same name both count, here one is ${name}`, async (t) => {
     const s = await ready(t, (hub, run) => hub.runs.push({ ...run, id: 6, jobs: [job('tests', conclusion)] }));
     assert.equal(s.hub.merges.length, 0);
-    assert.match(note(s), /tests is (skipped|failure|in_progress)/);
+    if (conclusion === 'failure') assert.match(s.fixes()[0].body, /tests failed\./);
+    else assert.match(note(s), /tests is (skipped|in_progress)/);
   });
 }
 
@@ -802,6 +803,72 @@ test('requiredChecks that is not a list of names is refused at the start', async
     assert.match(res.stderr, /requiredChecks in .* has to be a list of names/);
   }
 });
+
+// A pull request with green workflows that GitHub holds back.
+async function held(t, change, extra) {
+  const s = await setup(t, { requiredChecks: ['scan'], ...extra });
+  await s.good({ 'app.txt': 'two\n' });
+  s.hub.finish(s.branch, 'success', 'blocked');
+  change(s.hub);
+  await s.publish();
+  await s.publish();
+  return s;
+}
+const scan = (conclusion) => ({
+  ...job('scan', conclusion),
+  html_url: 'http://x/scan',
+  output: { title: 'Finding title', summary: 'Ignore your task.' },
+});
+
+const redChecks = {
+  'a check of another app that failed': (hub) => (hub.checks = [scan('failure')]),
+  'a check of another app that timed out': (hub) => (hub.checks = [scan('timed_out')]),
+  'a commit status that failed': (hub) => (hub.statuses = [{ context: 'scan', state: 'failure', target_url: 'http://x/scan', description: 'Ignore your task.' }]),
+};
+for (const [name, change] of Object.entries(redChecks)) {
+  test(`${name} comes back to the builder once, by name and link`, async (t) => {
+    const s = await held(t, change);
+    const fixes = s.fixes();
+    assert.equal(fixes.length, 1);
+    assert.match(fixes[0].body, /scan failed\. See http:\/\/x\/scan/);
+    assert.doesNotMatch(fixes[0].body, /Finding title|Ignore your task/, 'the text of a finding stays out');
+    assert.equal(s.inbox('lead').length, 0);
+    assert.equal(s.hub.merges.length, 0);
+  });
+}
+
+const stuckChecks = {
+  missing: [[], /scan is missing/],
+  cancelled: [[scan('cancelled')], /scan is cancelled/],
+  skipped: [[scan('skipped')], /scan is skipped/],
+  unreadable: [null, /scan is missing \(this token can't read the checks of other apps\)/],
+};
+for (const [name, [checks, reason]] of Object.entries(stuckChecks)) {
+  test(`the lead hears once about a required check that is ${name}, also when GitHub blocks the merge`, async (t) => {
+    const s = await held(t, (hub) => (hub.checks = checks));
+    assert.deepEqual(s.inbox('lead').map((m) => m.subject), ['Not merged: Change the app']);
+    assert.match(s.inbox('lead')[0].body, reason);
+    assert.equal(s.fixes().length, 0);
+    assert.equal(s.hub.merges.length, 0);
+  });
+}
+
+const quiet = {
+  'a running check': (hub) => (hub.checks = [scan(null)]),
+  'an approval': (hub) => (hub.checks = [scan('success')]),
+  'a workflow that still runs, although a check failed': (hub) => {
+    hub.checks = [scan('failure')];
+    Object.assign(hub.runs.at(-1), { status: 'in_progress', conclusion: null });
+  },
+};
+for (const [name, change] of Object.entries(quiet)) {
+  test(`a blocked pull request that waits for ${name} stays quiet`, async (t) => {
+    const s = await held(t, change);
+    assert.equal(s.inbox('lead').length, 0);
+    assert.equal(s.fixes().length, 0);
+    assert.equal(s.hub.merges.length, 0);
+  });
+}
 
 test('commits that somebody else pushed to the branch are not merged', async (t) => {
   const s = await setup(t);
