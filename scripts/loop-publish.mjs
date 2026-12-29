@@ -137,16 +137,17 @@ async function requiredChecks(config, gh) {
 }
 
 // Says which required checks are not green, or nothing. A check that has not started is in no list, so this goes
-// by the names that have to be there. "stuck" names what waiting alone doesn't change.
+// by the names that have to be there. "failed" holds the red ones by name and link, never their text, which could
+// carry instructions. "stuck" names what waiting alone doesn't change, once all workflow runs are completed.
 async function notGreen(config, gh, sha, runs) {
   const names = await requiredChecks(config, gh);
   if (!names.length) {
     const why = `no check is required by name for ${config.base}. Add a rule for it on GitHub, or name the checks in requiredChecks`;
-    return { why, stuck: why };
+    return { why, stuck: why, failed: [] };
   }
   const found = [];
-  const add = (name, state, final) => found.push({ name, state, final });
-  const addAll = (checks) => checks.forEach((check) => add(check.name, check.conclusion ?? check.status, check.status === 'completed'));
+  const add = (name, state, final, url) => found.push({ name, state, final, url });
+  const addAll = (checks) => checks.forEach((check) => add(check.name, check.conclusion ?? check.status, check.status === 'completed', check.html_url));
   for (const run of runs) addAll(await gh.list(`/actions/runs/${run.id}/jobs`, 'jobs'));
   let unread = '';
   // Only for what isn't a job of a workflow. Not every token may read these two, and then the name stays missing.
@@ -160,15 +161,18 @@ async function notGreen(config, gh, sha, runs) {
   };
   if (names.some((name) => !found.some((check) => check.name === name))) {
     await readOthers(`/commits/${sha}/check-runs`, 'check_runs', addAll);
-    await readOthers(`/commits/${sha}/status`, 'statuses', (all) => all.forEach(({ context, state }) => add(context, state, state !== 'pending')));
+    await readOthers(`/commits/${sha}/status`, 'statuses', (all) => all.forEach(({ context, state, target_url }) => add(context, state, state !== 'pending', target_url)));
   }
   // Two workflows can hold a check of the same name. Then all of them have to be green.
   const open = names.flatMap((name) => {
     const same = found.filter((check) => check.name === name);
-    return same.length ? same.filter((check) => check.state !== 'success') : [{ name, state: `missing${unread}`, final: false }];
+    return same.length ? same.filter((check) => check.state !== 'success') : [{ name, state: `missing${unread}`, final: true }];
   });
   const say = (checks) => [...new Set(checks.map((check) => `${check.name} is ${check.state}`))].join(', ');
-  return open.length ? { why: say(open), stuck: say(open.filter((check) => check.final)) } : null;
+  const link = (url) => (/^https?:\/\/\S+$/.test(url) ? ` See ${url}` : '');
+  const red = open.filter((check) => ['failure', 'timed_out'].includes(check.state));
+  const failed = [...new Set(red.map((check) => `${check.name} failed.${link(check.url)}`))];
+  return open.length ? { why: say(open), stuck: say(open.filter((check) => check.final)), failed } : null;
 }
 
 async function follow(config, gh, pr) {
@@ -180,6 +184,11 @@ async function follow(config, gh, pr) {
   }
   if (pr.sentBack === now.head.sha) return '';
   const sentBack = () => save(config, { ...pr, sentBack: now.head.sha });
+  const sendToBuilder = (why) => {
+    tell(config, config.builder, 'task', pr.id, `Fix: ${pr.title}`, `Pull request ${pr.number} can't be merged yet. Fix it on the same branch.\n${why.join('\n')}`);
+    sentBack();
+    return '';
+  };
   if (now.head.sha !== pr.sha) {
     // Somebody else pushed to the branch, so the review doesn't cover it any more.
     tell(config, config.reportTo, 'result', pr.id, `Changed by someone else: ${pr.title}`, `${now.html_url} holds commits that were not reviewed. A person has to decide.`);
@@ -191,27 +200,24 @@ async function follow(config, gh, pr) {
   const why = [];
   if (now.mergeable_state === 'dirty') why.push(`${config.base} moved on and the branch has conflicts now.`);
   for (const run of failed) why.push(await describe(gh, run));
-  if (why.length) {
-    tell(config, config.builder, 'task', pr.id, `Fix: ${pr.title}`, `Pull request ${pr.number} can't be merged yet. Fix it on the same branch.\n${why.join('\n')}`);
-    sentBack();
-    return '';
-  }
+  if (why.length) return sendToBuilder(why);
   if (runs.some((run) => ['cancelled', 'action_required', 'stale'].includes(run.conclusion))) {
     tell(config, config.reportTo, 'result', pr.id, `Needs a look: ${pr.title}`, `A workflow was cancelled or waits for a person: ${now.html_url}`);
     sentBack();
     return '';
   }
-  if (runs.length > 0 && runs.every((run) => run.status === 'completed' && ['skipped', 'neutral'].includes(run.conclusion))) {
+  // Required checks are judged when all workflow runs are completed, also while GitHub still blocks the merge.
+  const waits = `pull request ${pr.number} (${now.mergeable_state})`;
+  if (!runs.length || runs.some((run) => run.status !== 'completed')) return waits;
+  const open = await notGreen(config, gh, pr.sha, runs);
+  if (open?.failed.length) return sendToBuilder(open.failed);
+  if (runs.every((run) => ['skipped', 'neutral'].includes(run.conclusion))) {
     if (pr.told !== 'all-skipped') {
       tell(config, config.reportTo, 'result', pr.id, `Not merged: ${pr.title}`, `${now.html_url} waits because every workflow run was skipped or neutral.`);
       save(config, { ...pr, told: 'all-skipped' });
     }
     return `pull request ${pr.number}: all workflows skipped`;
   }
-  // The rules of the repository decide too. This and the names below make sure that a missing rule doesn't mean no tests.
-  const green = runs.some((run) => run.conclusion === 'success') && runs.every((run) => run.status === 'completed' && ['success', 'skipped', 'neutral'].includes(run.conclusion));
-  if (!green || now.mergeable_state !== 'clean') return `pull request ${pr.number} (${now.mergeable_state})`;
-  const open = await notGreen(config, gh, pr.sha, runs);
   if (open) {
     // Once, and it stays in view: the merge follows as soon as the check or the rules are put right.
     if (open.stuck && pr.told !== open.stuck) {
@@ -220,6 +226,9 @@ async function follow(config, gh, pr) {
     }
     return `pull request ${pr.number}: ${open.why}`;
   }
+  // The rules of the repository decide too. The names above make sure that a missing rule doesn't mean no tests.
+  const green = runs.some((run) => run.conclusion === 'success') && runs.every((run) => ['success', 'skipped', 'neutral'].includes(run.conclusion));
+  if (!green || now.mergeable_state !== 'clean') return waits;
   fetchBase(config);
   if (isOutdated(config, pr.sha, pr)) {
     askForUpdate(config, pr);

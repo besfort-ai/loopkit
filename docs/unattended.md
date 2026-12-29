@@ -60,9 +60,15 @@ It merges a pull request itself, once every required check succeeded, no workflo
 
 Which checks are required comes from the rules of the branch on GitHub. `requiredChecks` adds more by name, for example `["test", "Analyze (javascript-typescript)"]`. Name every check there that GitHub doesn't require itself, because one that hasn't started yet can't be noticed otherwise. A required check that is missing, still running, skipped, cancelled or neutral holds the merge back. So does a branch without any required check, and rules that can't be read.
 
+Once all workflow runs of the commit are completed, the publisher looks at the required checks, also when GitHub blocks the merge:
+
+- A required check that failed or timed out goes back to the builder, once per commit, like a failed workflow. The task holds the name and link of the check, not the text of its findings, which could carry instructions.
+- A required check that is missing, cancelled or skipped is reported to the lead once.
+- While it only waits for a running check or for an approval, nobody gets a message.
+
 A private repository on GitHub's free plan can't have rules, and GitHub says so when it is asked for them. Then the names in `requiredChecks` count alone, for example `"requiredChecks": ["test"]`, and without a name nothing is merged there. GitHub doesn't hold a merge back in such a repository, so name every check that has to be green.
 
-A check that isn't a job of a GitHub Actions workflow needs a token that can also read checks and commit statuses. GitHub doesn't offer the permission for checks on fine-grained personal tokens. The token of a GitHub App can have it. With a token that can't read them, such a check counts as missing.
+A check that isn't a job of a GitHub Actions workflow needs a token that can also read checks and commit statuses. GitHub doesn't offer the permission for checks on fine-grained personal tokens. The token of a GitHub App can have it. With a token that can't read them, such a check counts as missing, and the lead is told once.
 
 ## Stop
 
