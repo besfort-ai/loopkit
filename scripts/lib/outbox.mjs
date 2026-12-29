@@ -91,17 +91,31 @@ export function meetingPoint(config, sha) {
   return found.ok && !found.out.includes('\n') ? found.out : '';
 }
 
+// A renamed file counts with its old and its new name.
+export const changedFiles = (config, start, sha) => mustGit(config.repo, [...DIFF, '--name-only', '--no-renames', '-z', start, sha, '--']).split('\0').filter(Boolean);
+
+// Whether main changed one of these files in a commit that none of the "known" commits contains.
+export function mainChanged(config, files, known) {
+  const range = [baseRef(config), ...known.map((commit) => `^${commit}`)];
+  return files.length > 0 && mustGit(config.repo, ['--literal-pathspecs', 'rev-list', '--count', '--full-history', ...range, '--', ...files]) !== '0';
+}
+
 // Whether main changed one of these files after the review. Then a yes from before doesn't count any more:
 // it could bring back what a person has taken out since.
-export function isOutdated(config, sha, { start, main }) {
-  const files = mustGit(config.repo, [...DIFF, '--name-only', '--no-renames', '-z', start, sha, '--']).split('\0').filter(Boolean);
-  const range = `${main}..${baseRef(config)}`;
-  return files.length > 0 && mustGit(config.repo, ['--literal-pathspecs', 'rev-list', '--count', '--full-history', range, '--', ...files]) !== '0';
-}
+export const isOutdated = (config, sha, { start, main }) => mainChanged(config, changedFiles(config, start, sha), [main]);
 
 // Some file systems treat other spellings of a name as the same file.
 const plain = (path) => `/${path.replace(/\/$/, '')}/`.normalize('NFKC').toLowerCase();
 const isProtected = (config, file) => config.protectedPaths.some((name) => plain(file).includes(plain(name)));
+
+// Whether one of these names or patterns fits. They count in every folder. * stands for any text within one name
+// and ** for any folders. A slash or "./" in front changes nothing, so that such a name can't miss without a word.
+export const cleanName = (name) => name.trim().replace(/^(\.?\/)+/, '').replace(/\/+$/, '');
+const WILD = { '**/': '(.*/)?', '**': '.*', '*': '[^/]*' };
+export function matchesPath(names, file) {
+  const pattern = (name) => plain(cleanName(name)).split(/(\*\*\/|\*\*|\*)/).map((part) => WILD[part] ?? RegExp.escape(part)).join('');
+  return names.some((name) => new RegExp(pattern(name), 's').test(plain(file)));
+}
 
 const SKIPS_TESTS = /\[(skip ci|ci skip|no ci|skip actions|actions skip)\]|^skip-checks:/im;
 

@@ -7,18 +7,20 @@
 // outbox as untrusted: it checks every bundle again before anything becomes public. Nothing leaves
 // without a yes from loop-review for exactly these commits, this title and this summary. It merges
 // when every required check is there and green and GitHub allows it. Otherwise it sends the work back to the builder.
+// What askPaths or askAlways leave to a person becomes a pull request too, but it never merges that.
 // The builder's own commits stay on the machine: what goes out is one new commit with the reviewed files.
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { writeAtomic } from './lib/files.mjs';
 import { github } from './lib/github.mjs';
-import { OUTBOX_DEFAULTS, collect, fetchBase, inspect, isOutdated, meetingPoint, readRegular, unpack } from './lib/outbox.mjs';
+import { OUTBOX_DEFAULTS, changedFiles, cleanName, collect, fetchBase, inspect, isOutdated, mainChanged, matchesPath, meetingPoint, readRegular, unpack } from './lib/outbox.mjs';
 import { git, loadConfig, mail, mustGit, oneLine, sleep, tail } from './lib/proc.mjs';
 
-const DEFAULTS = { ...OUTBOX_DEFAULTS, requiredChecks: [], reviewerTokenFile: '', pollSeconds: 60 };
+const DEFAULTS = { ...OUTBOX_DEFAULTS, requiredChecks: [], askPaths: [], askAlways: false, reviewerTokenFile: '', pollSeconds: 60 };
 const REQUIRED = ['agent', 'builder', 'reportTo', 'mail', 'outbox', 'verdicts', 'repo', 'state', 'slug', 'tokenFile'];
 const MAX_VERDICT = 256 * 1024;
+const MAX_NAMES = 50;
 
 function tell(config, to, type, re, subject, body) {
   const send = (receiver, kind, title, text) => mail(config, ['send', '--to', receiver, '--type', kind, '--re', re, '--subject', oneLine(title)], text);
@@ -37,6 +39,24 @@ const askForUpdate = (config, { id, title }) =>
 
 const prPath = (config, thread) => join(config.state, `${thread}.json`);
 const save = (config, pr) => writeAtomic(prPath(config, pr.thread), JSON.stringify(pr, null, 2) + '\n');
+
+const remote = (config) => config.remote ?? `https://github.com/${config.slug}.git`;
+
+// As code, so that a file name can't mention accounts or add text of its own.
+function nameFiles(files) {
+  const names = files.slice(0, MAX_NAMES).map((file) => `\`${file.replace(/[`\p{C}\p{Zl}\p{Zp}]/gu, '?')}\``);
+  return names.join(', ') + (files.length > MAX_NAMES ? ` and ${files.length - MAX_NAMES} more` : '');
+}
+
+// The sentence that leaves a pull request to a person, or nothing when the publisher may merge it.
+// Once it was left to a person it stays so ("person"), also when a later version or the settings change.
+function personNote(config, { start, sha, person }) {
+  const files = config.askPaths.length ? changedFiles(config, start, sha).filter((file) => matchesPath(config.askPaths, file)) : [];
+  if (!files.length && !config.askAlways && !person) return '';
+  let what = nameFiles(files);
+  if (config.askAlways || !files.length) what = `all of its files${what && `, above all ${what}`}`;
+  return `Only a person may merge this pull request, after a look at ${what}.`;
+}
 
 // Null as long as there is no review of exactly this version.
 function verdictFor(config, note, digest) {
@@ -90,17 +110,28 @@ async function publish(config, gh, file) {
     }
     const owner = config.slug.split('/')[0];
     const [open] = await gh.rest('GET', `/pulls?state=open&head=${owner}:${encodeURIComponent(note.branch)}&base=${config.base}`);
-    const text = { title: note.title, body: `${note.summary}\n\n---\nWritten and reviewed by automated agents.` };
+    const path = prPath(config, note.thread);
+    const saved = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {};
+    const { person, asked } = saved.number === open?.number ? saved : {};
+    const forPerson = personNote(config, { start: verdict.start, sha, person });
+    // What the publisher pushed itself, also when the last push was cut off before it was noted down.
+    const ours = [sha, git(config.repo, ['rev-parse', '--verify', '--quiet', publishedRef(note)]).out];
+    if (forPerson && open && !ours.includes(open.head.sha)) {
+      const why = `${open.html_url} holds commits by someone else, so this newer version stays on this machine. A person has to decide.`;
+      tell(config, config.reportTo, 'result', note.id, `Not pushed: ${note.title}`, why);
+      return 'not pushed';
+    }
+    const text = { title: note.title, body: `${forPerson && `${forPerson}\n\n`}${note.summary}\n\n---\nWritten and reviewed by automated agents.` };
     // The text first: if GitHub fails here, nothing is half done.
     if (open) await gh.rest('PATCH', `/pulls/${open.number}`, text);
-    mustGit(config.repo, ['push', '--quiet', config.remote ?? `https://github.com/${config.slug}.git`, `${sha}:refs/heads/${note.branch}`], gh.gitEnv());
+    mustGit(config.repo, ['push', '--quiet', remote(config), `${sha}:refs/heads/${note.branch}`], gh.gitEnv());
     mustGit(config.repo, ['update-ref', publishedRef(note), sha]);
     const { number } = open ?? (await gh.rest('POST', '/pulls', { ...text, head: note.branch, base: config.base }));
     if (config.reviewerTokenFile) {
       const reviewer = github(config, config.reviewerTokenFile);
       await reviewer.rest('POST', `/pulls/${number}/reviews`, { commit_id: sha, event: 'APPROVE', body: String(verdict.text || 'Approved by automated review.') });
     }
-    save(config, { number, thread: note.thread, id: note.id, ...text, sha, start: verdict.start, main: verdict.main });
+    save(config, { number, thread: note.thread, id: note.id, ...text, sha, start: verdict.start, main: verdict.main, person: Boolean(forPerson), asked });
     return `pull request ${number}`;
   } finally {
     rmSync(bundle, { force: true });
@@ -175,6 +206,38 @@ async function notGreen(config, gh, sha, runs) {
   return open.length ? { why: say(open), stuck: say(open.filter((check) => check.final)), failed } : null;
 }
 
+// Tells the lead once, and says in the pull request when main gets in its way. That is a comment, because the
+// description may hold the words of a person by now. Returns the pull request as it is saved.
+async function leaveToPerson(config, gh, pr, now, forPerson) {
+  const keep = (change) => save(config, (pr = { ...pr, ...change }));
+  if (!pr.person) {
+    // It was opened before the settings asked for a person.
+    await gh.rest('PATCH', `/pulls/${pr.number}`, { body: `${forPerson}\n\n${now.body ?? ''}` });
+    keep({ person: true });
+  }
+  if (!pr.asked) {
+    tell(config, config.reportTo, 'result', pr.id, `Needs a person: ${pr.title}`, `${now.html_url}\n${forPerson}`);
+    keep({ asked: true });
+  }
+  fetchBase(config);
+  const head = now.head.sha;
+  if (!git(config.repo, ['cat-file', '-e', `${head}^{commit}`]).ok) {
+    mustGit(config.repo, ['fetch', '--quiet', '--no-tags', remote(config), `refs/heads/task/${pr.thread}`], gh.gitEnv());
+  }
+  // What a person already merged from main is part of the branch and needs no word.
+  const known = [pr.main, head];
+  const files = changedFiles(config, meetingPoint(config, head) || pr.start, head);
+  const changed = mainChanged(config, files, known) ? files.filter((file) => mainChanged(config, [file], known)) : [];
+  const said = pr.moved?.head === head ? pr.moved.files : null;
+  if (changed.some((file) => !said?.includes(file)) || (now.mergeable_state === 'dirty' && !said)) {
+    const base = `\`${config.base}\``;
+    const why = changed.length ? `${base} has newer changes to files of this pull request: ${nameFiles(changed)}.` : `This pull request conflicts with ${base} now.`;
+    await gh.rest('POST', `/issues/${pr.number}/comments`, { body: `${why} The branch stays as it is. Please check that the change is still right before you merge it.` });
+    keep({ moved: { head, files: changed } });
+  }
+  return pr;
+}
+
 async function follow(config, gh, pr) {
   const now = await gh.rest('GET', `/pulls/${pr.number}`);
   if (now.merged || now.state === 'closed') {
@@ -182,7 +245,10 @@ async function follow(config, gh, pr) {
     renameSync(prPath(config, pr.thread), join(config.state, 'closed', `${pr.thread}-${pr.number}.json`));
     return '';
   }
+  const forPerson = personNote(config, pr);
+  if (forPerson) pr = await leaveToPerson(config, gh, pr, now, forPerson);
   if (pr.sentBack === now.head.sha) return '';
+  const waits = `pull request ${pr.number} ${forPerson ? 'waits for a person' : `(${now.mergeable_state})`}`;
   const sentBack = () => save(config, { ...pr, sentBack: now.head.sha });
   const sendToBuilder = (why) => {
     tell(config, config.builder, 'task', pr.id, `Fix: ${pr.title}`, `Pull request ${pr.number} can't be merged yet. Fix it on the same branch.\n${why.join('\n')}`);
@@ -190,6 +256,8 @@ async function follow(config, gh, pr) {
     return '';
   };
   if (now.head.sha !== pr.sha) {
+    // The person who was asked works on it.
+    if (forPerson) return waits;
     // Somebody else pushed to the branch, so the review doesn't cover it any more.
     tell(config, config.reportTo, 'result', pr.id, `Changed by someone else: ${pr.title}`, `${now.html_url} holds commits that were not reviewed. A person has to decide.`);
     sentBack();
@@ -198,19 +266,20 @@ async function follow(config, gh, pr) {
   const runs = await gh.list(`/actions/runs?head_sha=${pr.sha}`, 'workflow_runs');
   const failed = runs.filter((run) => run.status === 'completed' && ['failure', 'timed_out', 'startup_failure'].includes(run.conclusion));
   const why = [];
-  if (now.mergeable_state === 'dirty') why.push(`${config.base} moved on and the branch has conflicts now.`);
+  if (now.mergeable_state === 'dirty' && !forPerson) why.push(`${config.base} moved on and the branch has conflicts now.`);
   for (const run of failed) why.push(await describe(gh, run));
   if (why.length) return sendToBuilder(why);
-  if (runs.some((run) => ['cancelled', 'action_required', 'stale'].includes(run.conclusion))) {
+  if (!forPerson && runs.some((run) => ['cancelled', 'action_required', 'stale'].includes(run.conclusion))) {
     tell(config, config.reportTo, 'result', pr.id, `Needs a look: ${pr.title}`, `A workflow was cancelled or waits for a person: ${now.html_url}`);
     sentBack();
     return '';
   }
   // Required checks are judged when all workflow runs are completed, also while GitHub still blocks the merge.
-  const waits = `pull request ${pr.number} (${now.mergeable_state})`;
   if (!runs.length || runs.some((run) => run.status !== 'completed')) return waits;
   const open = await notGreen(config, gh, pr.sha, runs);
   if (open?.failed.length) return sendToBuilder(open.failed);
+  // Everything below leads to a merge, or tells the lead why there is none.
+  if (forPerson) return waits;
   if (runs.every((run) => ['skipped', 'neutral'].includes(run.conclusion))) {
     if (pr.told !== 'all-skipped') {
       tell(config, config.reportTo, 'result', pr.id, `Not merged: ${pr.title}`, `${now.html_url} waits because every workflow run was skipped or neutral.`);
@@ -279,6 +348,11 @@ async function main() {
   if (!Array.isArray(names) || !names.every((name) => typeof name === 'string' && name.trim())) {
     throw new Error(`requiredChecks in ${values.config} has to be a list of names, for example ["test"]`);
   }
+  const { askPaths, askAlways } = config;
+  if (!Array.isArray(askPaths) || !askPaths.every((name) => typeof name === 'string' && cleanName(name))) {
+    throw new Error(`askPaths in ${values.config} has to be a list of names or patterns, for example ["servers", "*.tf"]`);
+  }
+  if (typeof askAlways !== 'boolean') throw new Error(`askAlways in ${values.config} has to be true or false`);
   for (const dir of ['handled', 'closed']) mkdirSync(join(config.state, dir), { recursive: true });
   const gh = github(config);
   for (;;) {
