@@ -182,6 +182,69 @@ test('a follow-up task in the same thread continues on the same branch', (t) => 
   assert.equal(s.git(join(s.dir, 'repo'), 'rev-list', '--count', `origin/main..task/${task}`), '2');
 });
 
+// A branch that somebody pushed after the runner's clone was made, and one more commit on main.
+function pushSecond(s) {
+  const origin = join(s.dir, 'origin');
+  s.git(origin, 'checkout', '-q', '-b', 'second');
+  writeFileSync(join(origin, 'second.txt'), 'from the second branch\n');
+  s.git(origin, 'add', '-A');
+  s.git(origin, 'commit', '-qm', 'second');
+  s.git(origin, 'checkout', '-q', 'main');
+  s.git(origin, 'commit', '-q', '--allow-empty', '-m', 'newer');
+}
+
+test('the other branches are there for a task, which still begins at the newest main', (t) => {
+  // The checks run in the worktree of the task.
+  const checks = ['git show origin/second:second.txt', 'test ! -e second.txt'];
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: done() }], { checks });
+  pushSecond(s);
+  const { id: task } = s.send();
+  const res = s.run();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.relay().done, 1);
+  assert.equal(s.calls().length, 1);
+  assert.equal(s.git(join(s.dir, 'repo'), 'rev-parse', `task/${task}~1`), s.git(join(s.dir, 'origin'), 'rev-parse', 'main'));
+});
+
+test('a branch that was deleted at the origin is gone in the next run', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: done() }, { write: { 'new.txt': 'hi\n' }, out: done() }]);
+  const branches = () => s.git(join(s.dir, 'repo'), 'for-each-ref', '--format=%(refname)', 'refs/remotes/origin').split('\n');
+  pushSecond(s);
+  s.send();
+  s.run();
+  assert.ok(branches().includes('refs/remotes/origin/second'));
+  s.git(join(s.dir, 'origin'), 'branch', '-qD', 'second');
+  s.send();
+  s.run();
+  assert.equal(s.relay().done, 2);
+  assert.ok(!branches().includes('refs/remotes/origin/second'));
+  assert.ok(branches().includes('refs/remotes/origin/main'));
+});
+
+test('a failed fetch of the other branches is logged once and does not stop the task', (t) => {
+  const s = setup(t, [{ out: done() }, { write: { 'new.txt': 'hi\n' }, out: done() }]);
+  pushSecond(s);
+  // Git can't write this branch as long as its lock is there.
+  writeFileSync(join(s.dir, 'repo', '.git', 'refs', 'remotes', 'origin', 'second.lock'), '');
+  const { id: task } = s.send();
+  const res = s.run();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.calls().length, 2, 'two attempts, so two fetches');
+  assert.equal(s.relay().done, 1);
+  assert.equal(res.stderr.match(/could not fetch the other branches/g)?.length, 1, res.stderr);
+  assert.equal(s.git(join(s.dir, 'repo'), 'rev-parse', `task/${task}~1`), s.git(join(s.dir, 'origin'), 'rev-parse', 'main'));
+});
+
+test('a failed fetch of main still starts nothing', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: done() }]);
+  s.git(join(s.dir, 'origin'), 'branch', '-qm', 'main', 'other');
+  s.send();
+  const res = s.run();
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /git fetch/);
+  assert.equal(s.calls().length, 0);
+});
+
 test('a secret in the change stops the hand-over', (t) => {
   const s = setup(t, [{ write: { 'new.txt': `ghp_${'a'.repeat(36)}\n` }, out: done() }]);
   s.send();

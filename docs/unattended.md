@@ -34,6 +34,7 @@ lead ──task──▶ mailbox ──▶ loop-run ──bundle──▶ loop-r
 ```
 
 - A task ends as done or as parked. It is parked after `maxAttempts`, at `maxTaskUsd`, or when the agent needs something only you have.
+- Before a task starts, all branches are fetched, and those deleted at the origin go. So a task can begin from `origin/<branch>` without network or sign-in. Its worktree still begins at the newest `main`. If only the other branches can't be fetched, the log says so once and the task goes on.
 - The costs are the estimates Claude Code reports, not your bill.
 - A usage limit or an outage isn't an attempt. The runner waits and tries again.
 - `forbidden` holds patterns that must not become public, such as ticket numbers. Keep this file out of the public repository.

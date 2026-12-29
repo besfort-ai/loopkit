@@ -46,12 +46,21 @@ const RESULT_SCHEMA = {
   },
 };
 
-function prepareWorktree(config, thread) {
+// Brings every branch, so that a task can begin from one without network or sign-in. Returns what went wrong.
+function fetchBranches(config) {
+  const res = git(config.repo, ['fetch', '--quiet', '--no-tags', '--prune', 'origin', '+refs/heads/*:refs/remotes/origin/*']);
+  return res.ok ? '' : `could not fetch the other branches: ${oneLine(res.err)}`;
+}
+
+function prepareWorktree(config, thread, warn) {
   // This folder is deleted at the end, so its name must never lead anywhere else.
   if (!ID.test(thread)) throw new Error('bad thread id');
   const path = join(config.work, thread);
   const branch = `task/${thread}`;
   mustGit(config.repo, ['fetch', '--quiet', 'origin', config.base]);
+  // On its own, because a task needs the base but can do without the others.
+  const problem = fetchBranches(config);
+  if (problem) warn(problem);
   if (existsSync(path)) return { path, branch, note: 'An earlier attempt was cut off or refused. Its changes are still here, check them first.' };
   mkdirSync(config.work, { recursive: true });
   mustGit(config.repo, ['worktree', 'prune']);
@@ -194,6 +203,12 @@ async function handle(config, msg) {
   let claimed = msg.state === 'claimed';
   let retrySeconds = config.retrySeconds;
   let tree;
+  let warned = false;
+  // Every attempt fetches again, but one line per task is enough.
+  const warnOnce = (text) => {
+    if (!warned) console.error(`${new Date().toISOString()} ${msg.id} ${text}`);
+    warned = true;
+  };
 
   const end = (outcome, subject, body) => {
     if (tree) {
@@ -212,7 +227,7 @@ async function handle(config, msg) {
     if (claim.attempts > config.maxAttempts) {
       return end('parked', `Parked after ${config.maxAttempts} attempts: ${msg.subject}`, state.lastFailure || 'The run was cut off each time.');
     }
-    tree = prepareWorktree(config, msg.thread);
+    tree = prepareWorktree(config, msg.thread, warnOnce);
     let result;
     for (;;) {
       const budget = config.maxTaskUsd - state.costUsd;
