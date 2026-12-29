@@ -9,11 +9,12 @@
 // another OS user, so nothing the model does here can reach that key.
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { parseArgs } from 'node:util';
+import { parseArgs, stripVTControlCharacters } from 'node:util';
+import { failureText } from './lib/check-output.mjs';
 import { askClaude } from './lib/claude.mjs';
 import { LIMIT_SUBJECT, dayBudget, limitMessage } from './lib/day-budget.mjs';
 import { ID, hasSecret, writeAtomic } from './lib/files.mjs';
-import { DIFF, Unavailable, baseRef, cleanEnv, fence, findForbidden, git, loadConfig, mail, mustGit, mustNetworkGit, networkGit, oneLine, run, sleep, stopOnSignal, tail } from './lib/proc.mjs';
+import { DIFF, Unavailable, baseRef, cleanEnv, fence, findForbidden, git, loadConfig, mail, mustGit, mustNetworkGit, networkGit, oneLine, run, sleep, stopOnSignal } from './lib/proc.mjs';
 import { MAX_PUBLIC_TEXT, textProblem } from './lib/public-text.mjs';
 import { SECRET, cleanSandboxStubs, commitSafe, continueFrom, keepWork, stagedHasSecret } from './lib/unfinished.mjs';
 
@@ -157,7 +158,26 @@ function buildPrompt(config, msg, history, tree, lastFailure, draft) {
   return parts.filter(Boolean).join('\n\n');
 }
 
-async function runChecks(config, tree, result) {
+// The full output of the last failed check of a task. It is next to the worktree, not in it.
+const checkLog = (config, thread) => `${treeOf(config, thread).path}.check.log`;
+const SECRET_OUTPUT = 'The output of the check looks like it holds a secret, so it is not shown here and no file was written with it.';
+
+// Returns what to say about the failed check. "state" remembers why there is no file.
+function noteFailure(config, thread, state, command, why, output) {
+  if (hasSecret(output)) {
+    state.logNote = SECRET_OUTPUT;
+    return `${failureText(command, why, '')}${SECRET_OUTPUT} Run the check to see it.`;
+  }
+  try {
+    writeAtomic(checkLog(config, thread), output);
+  } catch (err) {
+    // Such as a full disk. The task goes on without the file.
+    state.logNote = `The full output of the last failed check could not be written to a file: ${oneLine(err.message)}`;
+  }
+  return failureText(command, why, output);
+}
+
+async function runChecks(config, tree, thread, state, result) {
   const cwd = tree.path;
   cleanSandboxStubs(tree);
   mustGit(cwd, ['add', '--all']);
@@ -168,11 +188,15 @@ async function runChecks(config, tree, result) {
   const unchanged = git(cwd, ['diff', '--cached', '--quiet', '--merge-base', baseRef(config)]).ok && mustGit(cwd, ['rev-list', '--count', `${baseRef(config)}..HEAD`]) === '0';
   const unfit = !unchanged && textProblem(result);
   if (unfit) return `The change can't be published because ${unfit}. What is not for the commit and the pull request belongs in workNotes.`;
+  // What an earlier check left is out of date now.
+  rmSync(checkLog(config, thread), { force: true });
+  delete state.logNote;
   for (const check of config.checks) {
     const res = await run(check, [], { cwd, env: cleanEnv(), minutes: config.checkMinutes, shell: true });
     if (res.code !== 0) {
       const why = res.timedOut ? `no result after ${config.checkMinutes} minutes` : `exit ${res.code}`;
-      return `${check}: ${why}\n${tail(`${res.stdout}\n${res.stderr}`.trim())}`;
+      // Without colour codes, which also could hide a secret from the check for one.
+      return noteFailure(config, thread, state, check, why, stripVTControlCharacters(res.output));
     }
   }
   return '';
@@ -241,6 +265,18 @@ async function handle(config, day, msg) {
     if (tree) {
       if (final === 'parked' && !readOnly) { cleanSandboxStubs(tree); commitSafe(config, tree, 'Unfinished work'); }
       dropWorktree(config, tree);
+    }
+    // A parked task keeps the file for whoever reads the report. A finished one needs it no more.
+    if (!readOnly && ID.test(msg.thread)) {
+      const log = checkLog(config, msg.thread);
+      if (final === 'done') rmSync(log, { force: true });
+      else {
+        const note = existsSync(log) ? `The full output of the last failed check is in ${log}` : state.logNote;
+        if (note) {
+          body = `${body}\n\n${note}`;
+          always = [always, note].filter(Boolean).join('\n\n');
+        }
+      }
     }
     report(config, msg, readOnly ? 'answer' : 'result', subject, body, outcome, always);
     mail(config, ['finish', msg.id, '--state', final, '--cost', state.costUsd.toFixed(4), '--note', oneLine(subject)]);
@@ -366,7 +402,7 @@ async function handle(config, day, msg) {
     if (result.kind === 'done') {
       if (readOnly) return end('done', result.title, fullText(result));
       state.lastText = refusedText(result);
-      state.lastFailure = await runChecks(config, tree, result);
+      state.lastFailure = await runChecks(config, tree, msg.thread, state, result);
       if (!state.lastFailure) {
         cleanSandboxStubs(tree);
         mustGit(tree.path, ['add', '--all']);

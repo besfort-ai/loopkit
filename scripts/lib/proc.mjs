@@ -142,6 +142,22 @@ export function run(command, args, { cwd, env, input = '', minutes, shell = fals
     const child = spawn(command, args, { cwd, env, shell, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
     const out = [];
     const err = [];
+    // Both streams in the order they arrived. Whole lines only, so that one doesn't break a line of the other.
+    const both = [];
+    const collect = (stream, own) => {
+      let open = [];
+      stream.on('data', (chunk) => {
+        own.push(chunk);
+        const cut = chunk.lastIndexOf(10) + 1;
+        if (!cut) return open.push(chunk);
+        both.push(...open, chunk.subarray(0, cut));
+        open = [chunk.subarray(cut)];
+      });
+      return () => {
+        const rest = Buffer.concat(open);
+        if (rest.length) both.push(rest, Buffer.from('\n'));
+      };
+    };
     const groups = new Set(child.pid ? [child.pid] : []);
     let timedOut = false;
     let lastCall = null;
@@ -166,8 +182,8 @@ export function run(command, args, { cwd, env, input = '', minutes, shell = fals
       timedOut = true;
       end();
     }, minutes * 60_000);
-    child.stdout.on('data', (chunk) => out.push(chunk));
-    child.stderr.on('data', (chunk) => err.push(chunk));
+    const closeOut = collect(child.stdout, out);
+    const closeErr = collect(child.stderr, err);
     child.stdin.on('error', () => {});
     child.stdin.end(input);
     const finish = (code, problem = '') => {
@@ -187,7 +203,9 @@ export function run(command, args, { cwd, env, input = '', minutes, shell = fals
         if (!running.size) process.exit(0);
         return;
       }
-      done({ code, timedOut, stdout: text(out), stderr: text(err) + problem });
+      closeOut();
+      closeErr();
+      done({ code, timedOut, stdout: text(out), stderr: text(err) + problem, output: text(both) + problem });
     };
     child.on('error', (e) => finish(null, e.message));
     // "exit" and not "close": a leftover child that keeps the pipe open must not block the runner.
