@@ -43,12 +43,14 @@ export function collect(config, file, dir) {
   const texts = has(note?.title) && (typeof note.publicText === 'string' || has(note.summary));
   if (!texts || !ID.test(note.id) || !ID.test(note.thread) || file !== `${note.id}.json`) throw new Error(`${file} is invalid`);
   const string = (text) => (typeof text === 'string' ? text.trim() : '');
+  // Without the field the note is from before it existed. That stays undefined, so that the reviewer can be told.
+  const forPerson = note.forPerson === undefined ? undefined : string(note.forPerson);
   const data = readRegular(join(config.outbox, `${note.id}.bundle`), MAX_BUNDLE);
   mkdirSync(dir, { recursive: true });
   const bundle = join(dir, `${note.id}.bundle`);
   writeFileSync(bundle, data);
   return {
-    note: { id: note.id, thread: note.thread, branch: `task/${note.thread}`, title: oneLine(note.title), publicText: string(note.publicText), workNotes: string(note.workNotes) },
+    note: { id: note.id, thread: note.thread, branch: `task/${note.thread}`, title: oneLine(note.title), publicText: string(note.publicText), workNotes: string(note.workNotes), forPerson },
     digest: createHash('sha256').update(createHash('sha256').update(raw).digest()).update(data).digest('hex'),
     bundle,
   };
@@ -144,7 +146,7 @@ export function inspect(config, note, sha) {
   if (removed.length) return `it removes tests (${removed.join(', ')})`;
   if (SKIPS_TESTS.test(`${note.title}\n${note.publicText}`)) return 'its text tells GitHub to skip the tests';
   const diff = mustGit(config.repo, [...DIFF, '--unified=0', start, sha, '--']);
-  if (hasSecret(`${diff}\n${note.title}\n${note.publicText}`)) return 'it contains something that looks like a secret';
+  if (hasSecret(`${diff}\n${note.title}\n${note.publicText}\n${note.forPerson ?? ''}`)) return 'it contains something that looks like a secret';
   const found = findForbidden(config.forbidden, { diff, title: note.title, publicText: note.publicText, files: files('ACMT').join('\n') });
   if (found) return `it contains internal notes (${found})`;
   return '';

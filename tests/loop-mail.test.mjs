@@ -157,10 +157,10 @@ const result = ['send', '--to', 'project', '--type', 'result', '--subject', 'Don
 test('a result carries its outcome to the inbox and the thread', (t) => {
   const { ok } = mailbox(t);
   const { id } = ok('project', task, 'x');
-  for (const outcome of ['built', 'unchanged', 'merged', 'closed', 'waiting', 'needs-person', 'parked']) {
+  for (const outcome of ['built', 'unchanged', 'merged', 'merged-needs-person', 'closed', 'waiting', 'needs-person', 'parked']) {
     ok('relay', [...result, '--re', id, '--outcome', outcome], 'x');
   }
-  const want = ['built', 'unchanged', 'merged', 'closed', 'waiting', 'needs-person', 'parked'].sort();
+  const want = ['built', 'unchanged', 'merged', 'merged-needs-person', 'closed', 'waiting', 'needs-person', 'parked'].sort();
   assert.deepEqual(ok('project', ['inbox']).messages.map((m) => m.outcome).sort(), want);
   assert.deepEqual(ok('project', ['thread', id]).filter((m) => m.type === 'result').map((m) => m.outcome).sort(), want);
 });

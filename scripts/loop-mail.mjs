@@ -19,7 +19,7 @@ import { ID, hasSecret, writeAtomic } from './lib/files.mjs';
 const TYPES = ['task', 'question', 'answer', 'result', 'note'];
 const FINAL_STATES = ['done', 'parked'];
 // What a result reports, for programs. docs/unattended.md says what each value means.
-const OUTCOMES = ['built', 'unchanged', 'merged', 'closed', 'waiting', 'needs-person', 'parked'];
+const OUTCOMES = ['built', 'unchanged', 'merged', 'merged-needs-person', 'closed', 'waiting', 'needs-person', 'parked'];
 const NAME = /^[a-z][a-z0-9-]{0,31}$/;
 const MAX_BYTES = 64 * 1024;
 
