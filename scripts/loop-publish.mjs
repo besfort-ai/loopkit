@@ -16,7 +16,7 @@ import { parseArgs } from 'node:util';
 import { writeAtomic } from './lib/files.mjs';
 import { github } from './lib/github.mjs';
 import { OUTBOX_DEFAULTS, changedFiles, cleanName, collect, fetchBase, inspect, isOutdated, mainChanged, matchesPath, meetingPoint, readRegular, unpack } from './lib/outbox.mjs';
-import { git, loadConfig, mail, mustGit, mustNetworkGit, oneLine, sleep, stopOnSignal, tail } from './lib/proc.mjs';
+import { baseRef, git, loadConfig, mail, mustGit, mustNetworkGit, oneLine, sleep, stopOnSignal, tail } from './lib/proc.mjs';
 import { findWorkNotes, textProblem } from './lib/public-text.mjs';
 import { askVisibility, readVisibility, writeVisibility } from './lib/visibility.mjs';
 
@@ -77,6 +77,10 @@ function verdictFor(config, note, digest) {
   return verdict.digest === digest ? verdict : null;
 }
 
+// Whether the workflows on main are no longer those the branch starts from. GitHub takes the older ones in a push
+// for a change of workflows and refuses it without the right for that, which the publisher doesn't have.
+const hasOldWorkflows = (config, { start }) => changedFiles(config, start, baseRef(config)).some((file) => file.startsWith('.github/workflows/'));
+
 const publishedRef = (note) => `refs/published/${note.branch}`;
 
 // One commit with the reviewed files, title and public text, on top of what is already public of this branch.
@@ -121,7 +125,7 @@ async function publish(config, gh, file, again) {
       return 'sent back';
     }
     if (verdict.sha !== work) throw new Error('this is not the reviewed commit');
-    const sha = isOutdated(config, work, verdict) ? '' : reviewedCommit(config, note, work, verdict);
+    const sha = isOutdated(config, work, verdict) || hasOldWorkflows(config, verdict) ? '' : reviewedCommit(config, note, work, verdict);
     if (!sha) {
       askForUpdate(config, note);
       return 'sent back';

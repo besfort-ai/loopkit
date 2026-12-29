@@ -339,6 +339,55 @@ test('a yes stays when main changed other files since', async (t) => {
   assert.equal(s.hub.pulls.length, 1);
 });
 
+// Like GitHub for a token without the right for workflows: it refuses a branch whose workflows are not those of main.
+async function withWorkflow(t) {
+  const s = await setup(t);
+  mkdirSync(s.at('build', '.github', 'workflows'));
+  pushMain(s, '.github/workflows/ci.yml', 'on: push\n');
+  writeFileSync(s.at('origin', 'hooks', 'pre-receive'), `#!/bin/sh
+read old new ref
+[ "$ref" = refs/heads/main ] || git diff --quiet refs/heads/main "$new" -- .github/workflows || { echo 'refusing to update workflow' >&2; exit 1; }
+`);
+  chmodSync(s.at('origin', 'hooks', 'pre-receive'), 0o755);
+  s.handOver({ 'app.txt': 'two\n' });
+  s.claude(yes);
+  await s.review();
+  return s;
+}
+
+test('a branch with older workflows than main is brought up to date before it is pushed', async (t) => {
+  const s = await withWorkflow(t);
+  pushMain(s, '.github/workflows/ci.yml', 'on: pull_request\n');
+  for (const round of ['first', 'second']) {
+    const res = await s.publish();
+    assert.equal(res.status, 0, `${round} round: ${res.stderr}`);
+  }
+  assert.equal(s.git('origin', 'branch', '--list', 'task/*'), '');
+  assert.equal(s.hub.pulls.length, 0);
+  assert.deepEqual(s.inbox('lead'), []);
+  const fixes = s.fixes();
+  assert.equal(fixes.length, 1, 'the builder is asked once');
+  assert.match(fixes[0].body, /main moved on.*Bring the branch up to date with main/);
+
+  s.git('build', 'checkout', '-q', s.branch);
+  s.git('build', 'merge', '-q', '--no-edit', 'origin/main');
+  const res = await s.good({}, { note: fixes[0].id });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.hub.pulls.length, 1);
+  assert.equal(s.git('origin', 'diff', '--name-only', 'main', s.branch), 'app.txt');
+});
+
+test('a branch with the workflows of main is pushed, whatever else changed on main', async (t) => {
+  const s = await withWorkflow(t);
+  pushMain(s, '.github/ci.yml', 'on: never\n');
+  pushMain(s, '.github/workflows/ci.yml', 'on: pull_request\n');
+  pushMain(s, '.github/workflows/ci.yml', 'on: push\n');
+  const res = await s.publish();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.hub.pulls.length, 1);
+  assert.deepEqual(s.fixes(), []);
+});
+
 test('a full disk does not cost the work', async (t) => {
   const s = await setup(t);
   s.handOver({ 'app.txt': 'two\n' });

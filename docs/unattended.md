@@ -202,6 +202,8 @@ It refuses a change that touches `protectedPaths` (names that count in every fol
 
 What it pushes is one new commit with the reviewed files, title and public text. The builder's own commits, their messages, the work notes and `forPerson` stay on the machine. The review text that `reviewerTokenFile` posts is replaced by a fixed sentence in three cases: when there are work notes or when `forPerson` isn't empty, because the reviewer has read them, and when the review text itself matches the patterns for work notes. A yes ends when `main` changes one of the same files before the change is merged.
 
+When the files in `.github/workflows` on `main` are no longer those the branch starts from, nothing is pushed, and the builder is asked to bring the branch up to date. GitHub would refuse the push, because the token has no right to change workflows.
+
 It merges a pull request itself, once every required check succeeded, no workflow failed and GitHub's own rules allow it. Commits it didn't push are never merged. What you leave to a person it never merges either, see [below](#leave-the-merge-to-a-person).
 
 Which checks are required comes from the rules of the branch on GitHub. `requiredChecks` adds more by name, for example `["test", "Analyze (javascript-typescript)"]`. Name every check there that GitHub doesn't require itself, because one that hasn't started yet can't be noticed otherwise. A required check that is missing, still running, skipped, cancelled or neutral holds the merge back. So does a branch without any required check, and rules that can't be read.
