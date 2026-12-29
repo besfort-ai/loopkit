@@ -16,6 +16,32 @@ lead ──task──▶ mailbox ──▶ loop-run ──bundle──▶ loop-r
 4. **Rules for `main`**: pull request required, your tests required, no force push, nobody on the bypass list. The token belongs to a person, so whatever that person may skip, the publisher may skip too.
 5. **A mailbox**: `node scripts/loop-mail.mjs init --agents lead,app,github --task-from lead,github`
 
+## Two texts
+
+The builder hands over two texts in fields of their own, besides the title:
+
+| Field | What it holds | Where it goes |
+| --- | --- | --- |
+| `publicText` | For somebody who reads the code: what changed and why, what a reader has to know such as a change that breaks something, and one or two lines on the tests. At most 1,500 characters. | The commit, the pull request, the outbox note and the report |
+| `workNotes` | What didn't run and why, what is left, patches for somebody else, anything about the machine. | The outbox note and the report, never anything public |
+
+The note in the outbox has the fields `title`, `publicText` and `workNotes`. The report in the mailbox is the public text, followed by the work notes under the line `Work notes:`. Work notes longer than 15,000 characters are cut. The report of a task that is parked after its last attempt was refused begins with the reason. The refused text follows, with its public text cut at the limit, or is left out when it holds something that looks like a secret. When the last attempt failed without an answer, such as a run that took too long, the report holds only that reason.
+
+`loop-review` gets title and public text as what becomes public, and the work notes apart from them. It refuses when the public text holds work notes or leaves out something a reader has to know.
+
+### The check for work notes
+
+`loop-run` and `loop-publish` look for work notes in title and public text before anything is published, and so does `loop-review` before it spends money on a review. The list of patterns is fixed, in `scripts/lib/public-text.mjs`, and matches phrases such as:
+
+- a sandbox or "this machine" as the place of work, and temporary files or folders that are still there
+- the headings "Still to do", "Left to do" and "Left behind"
+- queue, task and ticket numbers
+- runbooks, and things kept outside the repository
+
+An empty or too long public text stops the change too. The words that were found go back to the builder, and nothing is pushed. Add your own patterns with `forbidden`. The list is narrow on purpose, so "Retry when the queue is full" passes. The reviewer judges the rest.
+
+A note from an older version has only a `summary`. It is not published: `loop-publish` sends the builder a task to hand over a public text. If the mailbox can't take that task, `reportTo` gets a message with the outcome `needs-person`.
+
 ## loop-run
 
 ```json
@@ -72,7 +98,7 @@ Your own agents can set it with `loop-mail send --type result --outcome <value>`
 
 ## loop-review
 
-Needs `outbox`, `verdicts` (a folder only the reviewer can write to), `repo` (its own clone) and `work`. It reads every finished change before anything becomes public and writes a verdict for exactly these commits, this title and this summary. Add your own points to look for in `rules`.
+Needs `outbox`, `verdicts` (a folder only the reviewer can write to), `repo` (its own clone) and `work`. It reads every finished change before anything becomes public and writes a verdict for exactly these commits, this title and this public text. Add your own points to look for in `rules`.
 
 Optional tiered review routing: set `smallModel` (for example `"sonnet"`), `smallEffort`, `smallDiffLines` (default `150`), and `escalatePaths` (path names that always use `model`, such as `"auth"` or `"migrations"`). Small diffs that touch no protected or escalated path run on `smallModel`; larger or sensitive diffs stay on `model` (default `"opus"`).
 
@@ -84,7 +110,7 @@ Optional `reviewerTokenFile`: path to a separate GitHub token (for example a sec
 
 It refuses a change that touches `protectedPaths` (names that count in every folder), removes tests, adds links or submodules, or holds a secret or a `forbidden` pattern. Then nothing is pushed and the lead gets a message. A change the reviewer refused goes back to the builder, also without a push.
 
-What it pushes is one new commit with the reviewed files, title and summary. The builder's own commits and their messages stay on the machine. A yes ends when `main` changes one of the same files before the change is merged.
+What it pushes is one new commit with the reviewed files, title and public text. The builder's own commits, their messages and the work notes stay on the machine. The review text that `reviewerTokenFile` posts is replaced by a fixed sentence in two cases: when there are work notes, because the reviewer has read them, and when the review text itself matches the patterns for work notes. A yes ends when `main` changes one of the same files before the change is merged.
 
 It merges a pull request itself, once every required check succeeded, no workflow failed and GitHub's own rules allow it. Commits it didn't push are never merged. What you leave to a person it never merges either, see [below](#leave-the-merge-to-a-person).
 

@@ -5,7 +5,8 @@
 //
 // Run it as its own OS user. It is the only program with a token that can push, and it treats the
 // outbox as untrusted: it checks every bundle again before anything becomes public. Nothing leaves
-// without a yes from loop-review for exactly these commits, this title and this summary. It merges
+// without a yes from loop-review for exactly these commits, this title and this public text. The work
+// notes of the builder are never part of what it pushes or opens. It merges
 // when every required check is there and green and GitHub allows it. Otherwise it sends the work back to the builder.
 // What askPaths or askAlways leave to a person becomes a pull request too, but it never merges that.
 // The builder's own commits stay on the machine: what goes out is one new commit with the reviewed files.
@@ -16,6 +17,7 @@ import { writeAtomic } from './lib/files.mjs';
 import { github } from './lib/github.mjs';
 import { OUTBOX_DEFAULTS, changedFiles, cleanName, collect, fetchBase, inspect, isOutdated, mainChanged, matchesPath, meetingPoint, readRegular, unpack } from './lib/outbox.mjs';
 import { git, loadConfig, mail, mustGit, mustNetworkGit, oneLine, sleep, stopOnSignal, tail } from './lib/proc.mjs';
+import { findWorkNotes, textProblem } from './lib/public-text.mjs';
 
 const DEFAULTS = { ...OUTBOX_DEFAULTS, requiredChecks: [], askPaths: [], askAlways: false, reviewerTokenFile: '', pollSeconds: 60, networkMinutes: 10, stopSeconds: 10 };
 const REQUIRED = ['agent', 'builder', 'reportTo', 'mail', 'outbox', 'verdicts', 'repo', 'state', 'slug', 'tokenFile'];
@@ -75,7 +77,7 @@ function verdictFor(config, note, digest) {
 
 const publishedRef = (note) => `refs/published/${note.branch}`;
 
-// One commit with the reviewed files, title and summary, on top of what is already public of this branch.
+// One commit with the reviewed files, title and public text, on top of what is already public of this branch.
 // So a refused version, and every step in between, never leaves the machine. Returns nothing when GitHub
 // would compare from another point than the reviewer did, because then the merge could undo work on main.
 function reviewedCommit(config, note, sha, { start, at }) {
@@ -87,7 +89,7 @@ function reviewedCommit(config, note, sha, { start, at }) {
   const commit =
     hasStart && files(last) === files(sha)
       ? last
-      : mustGit(config.repo, ['-c', 'user.useConfigOnly=true', 'commit-tree', ...parents, '-m', note.title, '-m', note.summary, files(sha)], {
+      : mustGit(config.repo, ['-c', 'user.useConfigOnly=true', 'commit-tree', ...parents, '-m', note.title, '-m', note.publicText, files(sha)], {
           GIT_AUTHOR_DATE: at,
           GIT_COMMITTER_DATE: at,
         });
@@ -102,6 +104,12 @@ async function publish(config, gh, file) {
     if (problem) {
       tell(config, config.reportTo, 'result', note.id, `Not published: ${note.title}`, `The change stays on this machine because ${problem}.`, 'needs-person');
       return 'refused';
+    }
+    // Before the verdict counts, so that a yes can't let work notes through.
+    const unfit = textProblem(note);
+    if (unfit) {
+      tell(config, config.builder, 'task', note.id, `Fix: ${note.title}`, `The change is not published because ${unfit}. Nothing new is public. Hand it over again on the same branch, with a title and a public text for the commit and the pull request. Everything else belongs in the work notes.`);
+      return 'sent back';
     }
     const verdict = verdictFor(config, note, digest);
     if (!verdict) return '';
@@ -128,7 +136,7 @@ async function publish(config, gh, file) {
       tell(config, config.reportTo, 'result', note.id, `Not pushed: ${note.title}`, why, 'needs-person');
       return 'not pushed';
     }
-    const text = { title: note.title, body: `${forPerson && `${forPerson}\n\n`}${note.summary}\n\n---\nWritten and reviewed by automated agents.` };
+    const text = { title: note.title, body: `${forPerson && `${forPerson}\n\n`}${note.publicText}\n\n---\nWritten and reviewed by automated agents.` };
     // The text first: if GitHub fails here, nothing is half done.
     if (open) await gh.rest('PATCH', `/pulls/${open.number}`, text);
     await mustNetworkGit(config, config.repo, ['push','--quiet', remote(config), `${sha}:refs/heads/${note.branch}`], gh.gitEnv());
@@ -136,7 +144,9 @@ async function publish(config, gh, file) {
     const { number } = open ?? (await gh.rest('POST', '/pulls', { ...text, head: note.branch, base: config.base }));
     if (config.reviewerTokenFile) {
       const reviewer = github(config, config.reviewerTokenFile);
-      await reviewer.rest('POST', `/pulls/${number}/reviews`, { commit_id: sha, event: 'APPROVE', body: String(verdict.text || 'Approved by automated review.') });
+      // A reviewer that has read work notes can repeat them in its own words, so then its text stays here.
+      const keep = note.workNotes || findWorkNotes(String(verdict.text ?? ''));
+      await reviewer.rest('POST', `/pulls/${number}/reviews`, { commit_id: sha, event: 'APPROVE', body: String((!keep && verdict.text) || 'Approved by automated review.') });
     }
     save(config, { number, thread: note.thread, id: note.id, ...text, sha, start: verdict.start, main: verdict.main, person: Boolean(forPerson), asked });
     return `pull request ${number}`;

@@ -40,7 +40,7 @@ if (step.hang) setInterval(() => {}, 1000);
 else console.log(JSON.stringify({ is_error: false, subtype: 'success', total_cost_usd: 1, ...step.out }));
 `;
 
-const done = (title = 'Add the file') => ({ structured_output: { state: 'done', title, summary: 'Added it.' } });
+const done = (title = 'Add the file') => ({ structured_output: { state: 'done', title, publicText: 'Added it.', workNotes: '' } });
 const down = { is_error: true, terminal_reason: 'api_error', total_cost_usd: 0, result: "You've hit your session limit" };
 
 function setup(t, plan, extra = {}) {
@@ -677,7 +677,7 @@ test('empty untracked sandbox stub files are removed before commit while real fi
   assert.deepEqual(files, ['new.txt', 'package.json']);
 });
 
-const parked = { structured_output: { state: 'parked', title: 'Needs a key', summary: 'The key is missing.' } };
+const parked = { structured_output: { state: 'parked', title: 'Needs a key', publicText: 'The key is missing.', workNotes: '' } };
 for (const [name, plan, outcome, subject] of [
   ['that the agent parks', { out: parked }, 'parked', 'Parked: Needs a key'],
   ['that ends without a change has nothing left to publish', { out: done('Nothing to do') }, 'unchanged', 'Nothing to do'],
@@ -691,10 +691,127 @@ for (const [name, plan, outcome, subject] of [
 }
 
 test('a report whose text the mailbox refuses keeps its outcome', (t) => {
-  const out = { structured_output: { state: 'parked', title: 'Needs a key', summary: `ghp_${'a'.repeat(36)}` } };
+  const out = { structured_output: { state: 'parked', title: 'Needs a key', workNotes: '', publicText: `ghp_${'a'.repeat(36)}` } };
   const s = setup(t, [{ out }]);
   s.send();
   assert.equal(s.run().status, 0);
   assert.match(s.reports()[0].body, /refused by the mailbox/);
   assert.equal(s.reports()[0].outcome, 'parked');
+});
+
+const answer = (publicText, workNotes = '', title = 'Add the file') => ({ structured_output: { state: 'done', title, publicText, workNotes } });
+const NOTES = 'The browser tests did not run, because no browser is installed.\nStill to do: task #41 in the sandbox.';
+
+test('a clean public text goes into the note unchanged, and the report holds the work notes too', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: answer('Adds new.txt.\n\nTested with the file check.', NOTES) }]);
+  const { id: task } = s.send();
+  const res = s.run();
+  assert.equal(res.status, 0, res.stderr);
+  const note = JSON.parse(readFileSync(join(s.dir, 'outbox', `${task}.json`), 'utf8'));
+  assert.equal(note.publicText, 'Adds new.txt.\n\nTested with the file check.');
+  assert.equal(note.workNotes, NOTES);
+  const { body } = s.reports()[0];
+  assert.match(body, /^Adds new\.txt\./);
+  assert.ok(body.includes(`Work notes:\n\n${NOTES}`), body);
+  assert.doesNotMatch(s.git(join(s.dir, 'repo'), 'log', '-1', '--format=%B', `task/${task}`), /browser/);
+});
+
+test('the builder is asked for a public text and for work notes apart from it', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: answer('Adds new.txt.') }]);
+  s.send();
+  s.run();
+  const [call] = s.calls();
+  const schema = JSON.parse(call.args[call.args.indexOf('--json-schema') + 1]);
+  assert.deepEqual(schema.required, ['state', 'title', 'publicText', 'workNotes']);
+  assert.match(call.prompt, /publicText/);
+  assert.match(call.prompt, /workNotes/);
+});
+
+for (const [name, bad, found] of [
+  ['work notes in the public text', answer('Adds new.txt.\n\nStill to do:\n- the second file'), /Still to do/],
+  ['work notes in the title', answer('Adds new.txt.', '', 'Add the file for task #57'), /task #57/],
+  ['a public text that is too long', answer('a'.repeat(1501)), /1501 characters/],
+  ['an empty public text', answer('  ', 'Nothing to say.'), /no public text/],
+]) {
+  test(`${name} is sent back to the builder`, (t) => {
+    const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: bad }, { out: answer('Adds new.txt.') }]);
+    const { id: task } = s.send();
+    s.run();
+    assert.equal(s.calls().length, 2);
+    assert.match(s.calls()[1].prompt, found);
+    assert.equal(JSON.parse(readFileSync(join(s.dir, 'outbox', `${task}.json`), 'utf8')).publicText, 'Adds new.txt.');
+  });
+}
+
+test('a task that is parked after refusals keeps the work notes in the report', (t) => {
+  const bad = { write: { 'new.txt': 'hi\n' }, out: answer('Left behind: a second file', 'The second file needs a key.') };
+  const s = setup(t, [bad, bad, bad]);
+  s.send();
+  s.run();
+  assert.equal(s.relay().parked, 1);
+  assert.match(s.reports()[0].body, /Left behind/);
+  assert.match(s.reports()[0].body, /The second file needs a key\./);
+  assert.ok(!existsSync(join(s.dir, 'outbox')));
+});
+
+for (const [name, out, reason, expected, absent] of [
+  ['holds something like a key', answer('Adds new.txt.', `The key is ghp_${'a'.repeat(36)}`), /the check is red/, /left out/, /ghp_/],
+  ['is far too long', answer('€'.repeat(80_000), '€'.repeat(20_000)), /80000 characters/, /Work notes:\n\n€/, /refused by the mailbox/],
+]) {
+  test(`a parked task still says why when the last text ${name}`, (t) => {
+    const attempt = { write: { 'new.txt': 'hi\n' }, out };
+    const s = setup(t, [attempt, attempt, attempt], { checks: ['echo the check is red; exit 1'] });
+    s.send();
+    s.run();
+    assert.equal(s.relay().parked, 1);
+    const { body } = s.reports()[0];
+    assert.match(body, reason);
+    assert.match(body, expected);
+    assert.doesNotMatch(body, absent);
+  });
+}
+
+test('a parked report does not put the text of a refused attempt below the failure of a later one', (t) => {
+  const refused = { write: { 'new.txt': 'hi\n' }, out: answer('Adds new.txt.\n\nLeft behind: a second file', 'The second file needs a key.') };
+  const failed = { out: { is_error: true, result: 'the run ended early' } };
+  const s = setup(t, [refused, failed, failed]);
+  s.send();
+  s.run();
+  assert.equal(s.calls().length, 3);
+  assert.equal(s.relay().parked, 1);
+  const { body } = s.reports()[0];
+  assert.match(body, /the run ended early/);
+  assert.doesNotMatch(body, /Adds new\.txt|Left behind|needs a key/);
+});
+
+test('a finished change whose work notes hold a secret is parked and not handed over', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: answer('Adds new.txt.', `The key is ghp_${'a'.repeat(36)}`) }]);
+  const { id: task } = s.send();
+  assert.equal(s.run().status, 0);
+  assert.equal(s.calls().length, 1);
+  assert.equal(s.relay().parked, 1);
+  const [report] = s.reports();
+  assert.equal(report.outcome, 'parked');
+  assert.match(report.subject, /secret/);
+  assert.doesNotMatch(`${report.subject}\n${report.body}`, /ghp_/);
+  assert.ok(!existsSync(join(s.dir, 'outbox')));
+  assert.equal(s.git(join(s.dir, 'repo'), 'rev-list', '--count', `origin/main..task/${task}`), '0');
+});
+
+test('a task without a change needs no public text', (t) => {
+  const s = setup(t, [{ out: answer('', 'The file is there already.') }], { checks: [] });
+  s.send();
+  s.run();
+  assert.equal(s.reports()[0].outcome, 'unchanged');
+  assert.match(s.reports()[0].body, /there already/);
+});
+
+test('very long work notes are cut, so that note and report still arrive', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: answer('Adds new.txt.', 'line of a patch\n'.repeat(5000)) }]);
+  const { id: task } = s.send();
+  s.run();
+  const note = JSON.parse(readFileSync(join(s.dir, 'outbox', `${task}.json`), 'utf8'));
+  assert.ok(note.workNotes.length <= 15_100);
+  assert.match(note.workNotes, /cut/);
+  assert.match(s.reports()[0].body, /line of a patch/);
 });

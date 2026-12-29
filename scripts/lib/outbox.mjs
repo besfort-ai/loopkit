@@ -38,14 +38,17 @@ export function collect(config, file, dir) {
   } catch {
     throw new Error(`${file} is not JSON`);
   }
-  const texts = [note?.title, note?.summary].every((text) => typeof text === 'string' && text.trim());
+  const has = (text) => typeof text === 'string' && text.trim();
+  // A note with only a "summary" is from before there were two texts. It has no public text, so it goes back.
+  const texts = has(note?.title) && (typeof note.publicText === 'string' || has(note.summary));
   if (!texts || !ID.test(note.id) || !ID.test(note.thread) || file !== `${note.id}.json`) throw new Error(`${file} is invalid`);
+  const string = (text) => (typeof text === 'string' ? text.trim() : '');
   const data = readRegular(join(config.outbox, `${note.id}.bundle`), MAX_BUNDLE);
   mkdirSync(dir, { recursive: true });
   const bundle = join(dir, `${note.id}.bundle`);
   writeFileSync(bundle, data);
   return {
-    note: { id: note.id, thread: note.thread, branch: `task/${note.thread}`, title: oneLine(note.title), summary: note.summary.trim() },
+    note: { id: note.id, thread: note.thread, branch: `task/${note.thread}`, title: oneLine(note.title), publicText: string(note.publicText), workNotes: string(note.workNotes) },
     digest: createHash('sha256').update(createHash('sha256').update(raw).digest()).update(data).digest('hex'),
     bundle,
   };
@@ -139,10 +142,10 @@ export function inspect(config, note, sha) {
   const moved = counts.flatMap((entry, i) => (/^\d+\t0\t$/.test(entry) && isTest(counts[i + 2]) && !counts[i + 1].includes('\ufffd') && place(counts[i + 1]) === place(counts[i + 2]) ? [counts[i + 1]] : []));
   const removed = files('D').filter((file) => isTest(file) && !moved.includes(file));
   if (removed.length) return `it removes tests (${removed.join(', ')})`;
-  if (SKIPS_TESTS.test(`${note.title}\n${note.summary}`)) return 'its text tells GitHub to skip the tests';
+  if (SKIPS_TESTS.test(`${note.title}\n${note.publicText}`)) return 'its text tells GitHub to skip the tests';
   const diff = mustGit(config.repo, [...DIFF, '--unified=0', start, sha, '--']);
-  if (hasSecret(`${diff}\n${note.title}\n${note.summary}`)) return 'it contains something that looks like a secret';
-  const found = findForbidden(config.forbidden, { diff, title: note.title, summary: note.summary, files: files('ACMT').join('\n') });
+  if (hasSecret(`${diff}\n${note.title}\n${note.publicText}`)) return 'it contains something that looks like a secret';
+  const found = findForbidden(config.forbidden, { diff, title: note.title, publicText: note.publicText, files: files('ACMT').join('\n') });
   if (found) return `it contains internal notes (${found})`;
   return '';
 }
