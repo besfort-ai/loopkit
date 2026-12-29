@@ -54,6 +54,22 @@ It means that something was unavailable, and is not a failed attempt of the task
 - `loop-review` writes the error to its log, writes no verdict and tries again in its next round.
 - `loop-publish` shows `trouble` and the error in its status and tries again in its next round.
 
+## Results
+
+Every message of type `result` from `loop-run` and `loop-publish` has a header field `outcome`. A program that reads results goes by this field, not by the subject. `inbox` and `thread` return it.
+
+| `outcome` | Sent by | What it means |
+| --- | --- | --- |
+| `built` | `loop-run` | The build is finished. Review and publishing follow. |
+| `unchanged` | `loop-run` | The task is finished without any commit. There is nothing to review or publish. |
+| `parked` | `loop-run` | The task stopped before it was finished. |
+| `merged` | `loop-publish` | The pull request is merged. |
+| `closed` | `loop-publish` | The pull request is closed without merging. |
+| `waiting` | `loop-publish` | Not merged yet. The publisher keeps watching. |
+| `needs-person` | `loop-publish` | A person has to act: the change is not published or not pushed, only a person may merge it, someone else changed it, or it needs a look. If there is a pull request, the publisher keeps watching it, so `merged` or `closed` can still follow. |
+
+Your own agents can set it with `loop-mail send --type result --outcome <value>`. Other values, and the option on other types, are refused. A result without the field is still valid.
+
 ## loop-review
 
 Needs `outbox`, `verdicts` (a folder only the reviewer can write to), `repo` (its own clone) and `work`. It reads every finished change before anything becomes public and writes a verdict for exactly these commits, this title and this summary. Add your own points to look for in `rules`.

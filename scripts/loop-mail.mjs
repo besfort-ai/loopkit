@@ -18,6 +18,8 @@ import { ID, hasSecret, writeAtomic } from './lib/files.mjs';
 
 const TYPES = ['task', 'question', 'answer', 'result', 'note'];
 const FINAL_STATES = ['done', 'parked'];
+// What a result reports, for programs. docs/unattended.md says what each value means.
+const OUTCOMES = ['built', 'unchanged', 'merged', 'closed', 'waiting', 'needs-person', 'parked'];
 const NAME = /^[a-z][a-z0-9-]{0,31}$/;
 const MAX_BYTES = 64 * 1024;
 
@@ -61,6 +63,7 @@ function parseMessage(text, from, id) {
     type: head.type,
     thread: head.thread || id,
     subject: head.subject || '',
+    ...(head.outcome !== undefined && { outcome: head.outcome }),
     body: match[2].trim(),
   };
 }
@@ -81,6 +84,10 @@ function readAll(root, config) {
         if (!ID.test(msg.thread)) throw new MailError('bad thread id');
         if (!config.agents.includes(msg.to)) throw new MailError(`unknown receiver "${msg.to}"`);
         if (!TYPES.includes(msg.type)) throw new MailError(`unknown type "${msg.type}"`);
+        if (msg.outcome !== undefined) {
+          if (msg.type !== 'result') throw new MailError('only a result has an outcome');
+          if (!OUTCOMES.includes(msg.outcome)) throw new MailError(`unknown outcome "${msg.outcome}"`);
+        }
         if (msg.type === 'task' && !config.taskFrom.includes(from)) {
           throw new MailError(`${from} may not hand out tasks`);
         }
@@ -149,12 +156,16 @@ const commands = {
   send(root, opts) {
     const config = loadConfig(root);
     const from = requireAgent(config, opts.as);
-    const { to, type } = opts;
+    const { to, type, outcome } = opts;
     const subject = (opts.subject || '').trim();
     if (!config.agents.includes(to) || to === from) throw new MailError('--to must name another agent', EXIT.usage);
     if (!TYPES.includes(type)) throw new MailError(`--type must be one of ${TYPES.join(', ')}`, EXIT.usage);
     if (!subject || /[\r\n]/.test(subject)) throw new MailError('--subject must be one line', EXIT.usage);
     if (type === 'task' && !config.taskFrom.includes(from)) throw new MailError(`${from} may not hand out tasks`);
+    if (outcome !== undefined) {
+      if (type !== 'result') throw new MailError('--outcome is only for type result', EXIT.usage);
+      if (!OUTCOMES.includes(outcome)) throw new MailError(`--outcome must be one of ${OUTCOMES.join(', ')}`, EXIT.usage);
+    }
 
     const now = new Date().toISOString().replace(/[-:.]/g, '');
     const id = `${now}-${randomBytes(4).toString('hex')}`;
@@ -170,7 +181,7 @@ const commands = {
       }
     }
     const body = readFileSync(0, 'utf8').trim();
-    const text = `---\nto: ${to}\ntype: ${type}\nthread: ${thread}\nsubject: ${subject}\n---\n${body}\n`;
+    const text = `---\nto: ${to}\ntype: ${type}\nthread: ${thread}\nsubject: ${subject}\n${outcome ? `outcome: ${outcome}\n` : ''}---\n${body}\n`;
     if (Buffer.byteLength(text) > MAX_BYTES) throw new MailError(`message is larger than ${MAX_BYTES} bytes`);
     if (hasSecret(text)) throw new MailError('message looks like it contains a secret');
     writeAtomic(join(root, 'mail', from, `${id}.md`), text, { exclusive: true });
@@ -277,6 +288,7 @@ function main() {
       to: { type: 'string' },
       type: { type: 'string' },
       subject: { type: 'string' },
+      outcome: { type: 'string' },
       re: { type: 'string' },
       state: { type: 'string' },
       note: { type: 'string' },

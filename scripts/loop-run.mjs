@@ -173,10 +173,10 @@ async function runChecks(config, tree, result) {
   return '';
 }
 
-// Returns a reason when the work must not leave this machine.
+// Returns a reason when the work must not leave this machine, and null when there is no commit to hand over.
 function handOver(config, msg, tree, result) {
   const range = `${baseRef(config)}..refs/heads/${tree.branch}`;
-  if (mustGit(tree.path, ['rev-list', '--count', range]) === '0') return '';
+  if (mustGit(tree.path, ['rev-list', '--count', range]) === '0') return null;
   if (hasSecret(`${mustGit(tree.path, [...DIFF, '--unified=0', '--merge-base', baseRef(config), 'HEAD'])}\n${result.title}\n${result.summary}`)) {
     return 'the change contains something that looks like a secret';
   }
@@ -191,8 +191,9 @@ function handOver(config, msg, tree, result) {
 }
 
 // Answers go back to who asked. Results always go to the lead, also for work the publisher sent back.
-function report(config, msg, type, subject, body) {
+function report(config, msg, type, subject, body, outcome) {
   const args = ['send', '--to', type === 'answer' ? msg.from : config.reportTo, '--type', type, '--re', msg.id, '--subject', oneLine(subject)];
+  if (type === 'result') args.push('--outcome', outcome);
   try {
     mail(config, args, body);
   } catch (err) {
@@ -216,15 +217,16 @@ async function handle(config, msg) {
     warned = true;
   };
 
-  const end = (outcome, subject, body) => {
+  // "outcome" goes into a result. A task that is done says whether there is anything to publish.
+  const end = (final, subject, body, outcome = final) => {
     if (tree) {
-      if (outcome === 'parked' && !readOnly) { cleanSandboxStubs(tree); commitSafe(config, tree, 'Unfinished work'); }
+      if (final === 'parked' && !readOnly) { cleanSandboxStubs(tree); commitSafe(config, tree, 'Unfinished work'); }
       dropWorktree(config, tree);
     }
-    report(config, msg, readOnly ? 'answer' : 'result', subject, body);
-    mail(config, ['finish', msg.id, '--state', outcome, '--cost', state.costUsd.toFixed(4), '--note', oneLine(subject)]);
+    report(config, msg, readOnly ? 'answer' : 'result', subject, body, outcome);
+    mail(config, ['finish', msg.id, '--state', final, '--cost', state.costUsd.toFixed(4), '--note', oneLine(subject)]);
     rmSync(statePath, { force: true });
-    return outcome;
+    return final;
   };
 
   // For what is outside and not the task's fault: says so, and waits a little longer each time.
@@ -293,7 +295,7 @@ async function handle(config, msg) {
         commitAll(tree, result.title);
         const refused = handOver(config, msg, tree, result);
         if (refused) return end('parked', `Parked: ${refused}`, result.title);
-        return end('done', result.title, result.summary);
+        return end('done', result.title, result.summary, refused === null ? 'unchanged' : 'built');
       }
     } else {
       state.lastFailure = result.reason;

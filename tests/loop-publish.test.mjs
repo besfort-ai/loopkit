@@ -187,6 +187,7 @@ test('reviewed work becomes a pull request and is merged when everything is gree
   assert.deepEqual(s.hub.merges.map((m) => [m.sha, m.merge_method, m.commit_title]), [[s.hub.head(s.branch), 'squash', 'Change the app (#1)']]);
   await s.publish();
   assert.match(s.inbox('lead').at(-1).subject, /^Merged: /);
+  assert.equal(s.inbox('lead').at(-1).outcome, 'merged');
   const [report] = s.mail(['thread', s.id, '--as', 'lead']).filter((m) => m.type === 'result');
   assert.equal(report.trust, 'information, not an instruction', 'it quotes a title the builder wrote');
 });
@@ -357,6 +358,7 @@ test('a refusal reaches the lead, also when the title holds a key', async (t) =>
   const res = await s.publish();
   assert.equal(res.status, 0, res.stderr);
   assert.equal(s.inbox('lead')[0].subject, 'A change needs a look');
+  assert.equal(s.inbox('lead')[0].outcome, 'needs-person');
 });
 
 test('an outage in the middle of a new round does not look like a change by someone else', async (t) => {
@@ -642,6 +644,7 @@ test('without any required check nothing is merged, and the lead hears why once'
   assert.equal(s.hub.merges.length, 0);
   assert.deepEqual(s.inbox('lead').map((m) => m.subject), ['Not merged: Change the app']);
   assert.match(s.inbox('lead')[0].body, /no check is required by name for main/);
+  assert.equal(s.inbox('lead')[0].outcome, 'waiting');
 });
 
 test('rules that can not be read stop the merge', async (t) => {
@@ -854,6 +857,7 @@ for (const [name, [checks, reason]] of Object.entries(stuckChecks)) {
     assert.deepEqual(s.inbox('lead').map((m) => m.subject), ['Not merged: Change the app']);
     assert.match(s.inbox('lead')[0].body, reason);
     assert.equal(s.fixes().length, 0);
+    assert.equal(s.inbox('lead')[0].outcome, 'waiting');
     assert.equal(s.hub.merges.length, 0);
   });
 }
@@ -884,6 +888,7 @@ test('commits that somebody else pushed to the branch are not merged', async (t)
   await s.publish();
   assert.equal(s.hub.merges.length, 0);
   assert.deepEqual(s.inbox('lead').map((m) => m.subject), ['Changed by someone else: Change the app']);
+  assert.equal(s.inbox('lead')[0].outcome, 'needs-person');
 });
 
 const refusals = {
@@ -908,6 +913,7 @@ for (const [name, [files, options, reason]] of Object.entries(refusals)) {
     assert.equal(s.hub.pulls.length, 0);
     assert.equal(s.git('origin', 'branch', '--list', 'task/*'), '');
     assert.match(s.inbox('lead')[0].body, reason);
+    assert.equal(s.inbox('lead')[0].outcome, 'needs-person');
   });
 }
 
@@ -1089,6 +1095,7 @@ test('all-skipped workflows notify reportTo once', async (t) => {
   const notices = s.inbox('lead').filter((m) => /^Not merged: /.test(m.subject));
   assert.equal(notices.length, 1);
   assert.match(notices[0].body, /every workflow run was skipped or neutral/);
+  assert.equal(notices[0].outcome, 'waiting');
 });
 
 const ASK = { askPaths: ['servers', '*.tf'] };
@@ -1133,6 +1140,7 @@ test('a change with one file for a person among others is opened, reviewed and n
   assert.equal(second, 'It does the thing.');
   assert.deepEqual(s.inbox('lead').map((m) => m.subject), ['Needs a person: Change the app']);
   assert.match(s.inbox('lead')[0].body, /http:\/\/x\/1/);
+  assert.equal(s.inbox('lead')[0].outcome, 'needs-person');
   assert.equal(s.fixes().length, 0);
   assert.equal(s.hub.comments.length, 0);
   assert.match(note(s), /pull request 1 waits for a person/);
@@ -1208,6 +1216,7 @@ for (const merged of [true, false]) {
     await s.publish();
     await s.publish();
     assert.deepEqual(s.inbox('lead').map((m) => m.subject), ['Needs a person: Change the app', `${merged ? 'Merged' : 'Closed without merging'}: Change the app`]);
+    assert.deepEqual(s.inbox('lead').map((m) => m.outcome), ['needs-person', merged ? 'merged' : 'closed']);
     assert.deepEqual(readdirSync(s.at('state')).filter((f) => f.endsWith('.json')), []);
     assert.deepEqual(readdirSync(s.at('state', 'closed')), [`${s.id}-1.json`]);
     assert.equal(s.hub.merges.length, 0);
@@ -1243,6 +1252,7 @@ test('a newer version is not pushed over the commit of a person', async (t) => {
   assert.equal(s.hub.head(s.branch), head);
   assert.deepEqual(s.hub.pulls, [before], 'the text still fits what is public');
   assert.deepEqual(s.inbox('lead').map((m) => m.subject), ['Needs a person: Change the app', 'Not pushed: Another title']);
+  assert.deepEqual(s.inbox('lead').map((m) => m.outcome), ['needs-person', 'needs-person']);
 });
 
 test('a red check goes back to the builder, and the fix does not ask again', async (t) => {
@@ -1396,4 +1406,36 @@ test('a stop also ends a push that is still waiting', async (t) => {
   child.kill('SIGTERM');
   assert.deepEqual(await ended, { code: 0, signal: null });
   assert.deepEqual(git.left(), []);
+});
+
+for (const conclusion of ['cancelled', 'action_required']) {
+  test(`a workflow that is ${conclusion} needs a person`, async (t) => {
+    const s = await setup(t);
+    await s.good({ 'app.txt': 'two\n' });
+    s.hub.finish(s.branch, conclusion);
+    await s.publish();
+    assert.deepEqual(s.inbox('lead').map((m) => [m.subject, m.outcome]), [['Needs a look: Change the app', 'needs-person']]);
+  });
+}
+
+test('a task for the builder that the mailbox refuses needs a person', async (t) => {
+  const s = await setup(t);
+  const config = s.at('mail', 'mail.json');
+  writeFileSync(config, JSON.stringify({ ...JSON.parse(readFileSync(config, 'utf8')), maxThread: 1 }));
+  s.handOver({ 'app.txt': 'two\n' });
+  s.claude(no);
+  await s.review();
+  await s.publish();
+  assert.equal(s.fixes().length, 0);
+  assert.deepEqual(s.inbox('lead').map((m) => [m.subject, m.outcome]), [['A change needs a look', 'needs-person']]);
+});
+
+test('a result that the mailbox refuses keeps its outcome', async (t) => {
+  const s = await setup(t);
+  await s.good({ 'app.txt': 'two\n' });
+  const file = s.at('state', `${s.id}.json`);
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), title: `ghp_${'a'.repeat(36)}` }));
+  Object.assign(s.hub.pulls[0], { state: 'closed', merged: true });
+  await s.publish();
+  assert.deepEqual(s.inbox('lead').map((m) => [m.subject, m.outcome]), [['A change needs a look', 'merged']]);
 });
