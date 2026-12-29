@@ -43,6 +43,26 @@ An empty or too long public text stops the change too. The words that were found
 
 A note from an older version has only a `summary`. It is not published: `loop-publish` sends the builder a task to hand over a public text. If the mailbox can't take that task, `reportTo` gets a message with the outcome `needs-person`.
 
+## Public or private
+
+The builder and the reviewer are told whether the repository is public or private. In a private one the reviewer doesn't refuse internal content, such as names, plans or task numbers, because of publication. Everything else is reviewed as strictly as in a public one: the split into `publicText` and `workNotes`, the search for secrets, `forbidden` and the check for work notes stay.
+
+Nobody sets which kind it is. In every round `loop-publish` asks GitHub for the repository and writes the answer (`private`) into a file. The other two only read that file and need no token for it. Set the same `visibilityFile` in the settings of `loop-publish`, `loop-review` and `loop-run`, for example `"visibilityFile": "/srv/app/visibility/visibility.json"`:
+
+- Put it into a folder of its own that only the OS user of the publisher can write to and the other two can read. It must not be in the outbox or in any other folder the builder can write to, because whoever writes this file decides how strict the review is. The file is written for everyone to read, unless the umask of the publisher forbids it.
+- Use one file per repository.
+- The token needs no new permission. Every fine-grained token can read the metadata of its repositories.
+
+**Everything unclear means public:** no `visibilityFile`, a file that is missing or can't be read, a link in its place, an answer without a clear `private`, or one older than a day. The log of `loop-run` and `loop-review` says why a file that is set wasn't used. When GitHub gives no answer, the last one stays until it is a day old, and `loop-publish` shows `trouble`. What a change says about its repository, in its files or its texts, never counts.
+
+The verdict says for which kind of repository the review was made. Before `loop-publish` publishes a change that was reviewed for a private one, it asks GitHub again:
+
+- If the repository is public by then, nothing is published. `loop-publish` names the change in `visibilityFile`, and `loop-review` reviews it again for a public repository. What was published before isn't reviewed again.
+- If GitHub gives no answer, the change waits for the next round.
+- A pull request that is already open isn't merged by `loop-publish` either once the repository is public. It goes back to the builder, and what the builder hands over gets a new review. Its content is visible already, so look through the open pull requests, the branches and the history yourself before you make a repository public.
+
+A verdict from an older version doesn't name the kind and counts as made for a public repository.
+
 ## loop-run
 
 ```json
@@ -166,13 +186,15 @@ Your own agents can set it with `loop-mail send --type result --outcome <value>`
 
 ## loop-review
 
-Needs `outbox`, `verdicts` (a folder only the reviewer can write to), `repo` (its own clone) and `work`. It reads every finished change before anything becomes public and writes a verdict for exactly these commits, this title and this public text. Add your own points to look for in `rules`.
+Needs `outbox`, `verdicts` (a folder only the reviewer can write to), `repo` (its own clone) and `work`. It reads every finished change before anything becomes public and writes a verdict for exactly these commits, this title and this public text. Add your own points to look for in `rules`. Without `visibilityFile` every repository is reviewed as a public one, see [above](#public-or-private).
 
 Optional tiered review routing: set `smallModel` (for example `"sonnet"`), `smallEffort`, `smallDiffLines` (default `150`), and `escalatePaths` (path names that always use `model`, such as `"auth"` or `"migrations"`). Small diffs that touch no protected or escalated path run on `smallModel`; larger or sensitive diffs stay on `model` (default `"opus"`).
 
 ## loop-publish
 
 Needs `agent`, `builder`, `reportTo`, `mail`, `outbox`, `verdicts`, `repo` (its own bare clone, with the name and address for commits set in it), `state`, `slug` and `tokenFile`.
+
+Optional `visibilityFile`: where it leaves for the other two programs whether the repository is public or private, see [above](#public-or-private).
 
 Optional `reviewerTokenFile`: path to a separate GitHub token (for example a second GitHub App) used to post the `loop-review` approval as a GitHub pull request review on the reviewed commit.
 
