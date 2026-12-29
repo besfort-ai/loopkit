@@ -6,7 +6,7 @@
 // Run it as its own OS user. It is the only program with a token that can push, and it treats the
 // outbox as untrusted: it checks every bundle again before anything becomes public. Nothing leaves
 // without a yes from loop-review for exactly these commits, this title and this public text. The work
-// notes of the builder are never part of what it pushes or opens. It merges
+// notes of the builder, and what it leaves for a person, are never part of what it pushes or opens. It merges
 // when every required check is there and green and GitHub allows it. Otherwise it sends the work back to the builder.
 // What askPaths or askAlways leave to a person becomes a pull request too, but it never merges that.
 // The builder's own commits stay on the machine: what goes out is one new commit with the reviewed files.
@@ -59,6 +59,7 @@ function nameFiles(files) {
 
 // The sentence that leaves a pull request to a person, or nothing when the publisher may merge it.
 // Once it was left to a person it stays so ("person"), also when a later version or the settings change.
+// This is about who merges. What is left to do besides that is the builder's "forPerson" in the note.
 function personNote(config, { start, sha, person }) {
   const files = config.askPaths.length ? changedFiles(config, start, sha).filter((file) => matchesPath(config.askPaths, file)) : [];
   if (!files.length && !config.askAlways && !person) return '';
@@ -134,6 +135,8 @@ async function publish(config, gh, file) {
     if (forPerson && open && !ours.includes(open.head.sha)) {
       const why = `${open.html_url} holds commits by someone else, so this newer version stays on this machine. A person has to decide.`;
       tell(config, config.reportTo, 'result', note.id, `Not pushed: ${note.title}`, why, 'needs-person');
+      // What this version leaves for a person still counts when the pull request is merged.
+      if (note.forPerson && saved.number) save(config, { ...saved, forPerson: note.forPerson });
       return 'not pushed';
     }
     const text = { title: note.title, body: `${forPerson && `${forPerson}\n\n`}${note.publicText}\n\n---\nWritten and reviewed by automated agents.` };
@@ -144,11 +147,11 @@ async function publish(config, gh, file) {
     const { number } = open ?? (await gh.rest('POST', '/pulls', { ...text, head: note.branch, base: config.base }));
     if (config.reviewerTokenFile) {
       const reviewer = github(config, config.reviewerTokenFile);
-      // A reviewer that has read work notes can repeat them in its own words, so then its text stays here.
-      const keep = note.workNotes || findWorkNotes(String(verdict.text ?? ''));
+      // A reviewer that has read private texts can repeat them in its own words, so then its text stays here.
+      const keep = note.workNotes || note.forPerson || findWorkNotes(String(verdict.text ?? ''));
       await reviewer.rest('POST', `/pulls/${number}/reviews`, { commit_id: sha, event: 'APPROVE', body: String((!keep && verdict.text) || 'Approved by automated review.') });
     }
-    save(config, { number, thread: note.thread, id: note.id, ...text, sha, start: verdict.start, main: verdict.main, person: Boolean(forPerson), asked });
+    save(config, { number, thread: note.thread, id: note.id, ...text, sha, start: verdict.start, main: verdict.main, person: Boolean(forPerson), asked, forPerson: note.forPerson });
     return `pull request ${number}`;
   } finally {
     rmSync(bundle, { force: true });
@@ -258,7 +261,10 @@ async function leaveToPerson(config, gh, pr, now, forPerson) {
 async function follow(config, gh, pr) {
   const now = await gh.rest('GET', `/pulls/${pr.number}`);
   if (now.merged || now.state === 'closed') {
-    tell(config, config.reportTo, 'result', pr.id, `${now.merged ? 'Merged' : 'Closed without merging'}: ${pr.title}`, now.html_url, now.merged ? 'merged' : 'closed');
+    let [subject, body, outcome] = now.merged ? ['Merged', now.html_url, 'merged'] : ['Closed without merging', now.html_url, 'closed'];
+    // "merged" says that nothing is left, so it must not be used while a person has something to do.
+    if (now.merged && pr.forPerson) [subject, body, outcome] = ['Merged, a person has to act', `${body}\n\nA person still has to:\n\n${pr.forPerson}`, 'merged-needs-person'];
+    tell(config, config.reportTo, 'result', pr.id, `${subject}: ${pr.title}`, body, outcome);
     renameSync(prPath(config, pr.thread), join(config.state, 'closed', `${pr.thread}-${pr.number}.json`));
     return '';
   }

@@ -699,7 +699,7 @@ test('a report whose text the mailbox refuses keeps its outcome', (t) => {
   assert.equal(s.reports()[0].outcome, 'parked');
 });
 
-const answer = (publicText, workNotes = '', title = 'Add the file') => ({ structured_output: { state: 'done', title, publicText, workNotes } });
+const answer = (publicText, workNotes = '', title = 'Add the file', forPerson) => ({ structured_output: { state: 'done', title, publicText, workNotes, forPerson } });
 const NOTES = 'The browser tests did not run, because no browser is installed.\nStill to do: task #41 in the sandbox.';
 
 test('a clean public text goes into the note unchanged, and the report holds the work notes too', (t) => {
@@ -722,9 +722,12 @@ test('the builder is asked for a public text and for work notes apart from it', 
   s.run();
   const [call] = s.calls();
   const schema = JSON.parse(call.args[call.args.indexOf('--json-schema') + 1]);
-  assert.deepEqual(schema.required, ['state', 'title', 'publicText', 'workNotes']);
+  assert.deepEqual(schema.required, ['state', 'title', 'publicText', 'workNotes', 'forPerson']);
   assert.match(call.prompt, /publicText/);
   assert.match(call.prompt, /workNotes/);
+  assert.match(call.prompt, /forPerson[^\n]*wish/);
+  assert.match(call.prompt, /forPerson[^\n]*4000 characters/);
+  assert.match(schema.properties.forPerson.description, /4000 characters/);
 });
 
 for (const [name, bad, found] of [
@@ -814,6 +817,22 @@ test('very long work notes are cut, so that note and report still arrive', (t) =
   assert.ok(note.workNotes.length <= 15_100);
   assert.match(note.workNotes, /cut/);
   assert.match(s.reports()[0].body, /line of a patch/);
+});
+
+test('a very long text for a person is cut and says so, and note and report still arrive with every text at its limit', (t) => {
+  // Three bytes each, so that the size in bytes is at its worst too.
+  const out = answer('€'.repeat(1500), '€'.repeat(15_001), 'Add the file', `${'€'.repeat(4000)}beyond`);
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out }]);
+  const { id: task } = s.send();
+  assert.equal(s.run().status, 0);
+  const cut = `${'€'.repeat(4000)}\n[The rest is cut.]`;
+  const raw = readFileSync(join(s.dir, 'outbox', `${task}.json`));
+  assert.ok(raw.length <= 64 * 1024, 'the reviewer and the publisher read no larger note');
+  assert.equal(JSON.parse(raw).forPerson, cut);
+  const [{ outcome, body }] = s.reports();
+  assert.equal(outcome, 'built');
+  assert.ok(body.includes(`[The rest is cut.]\n\nFor a person:\n\n${cut}`), 'the work notes are cut and the text for a person follows whole up to its limit');
+  assert.doesNotMatch(body, /refused by the mailbox|beyond/);
 });
 
 const KEY = `ghp_${'a'.repeat(36)}`;
@@ -1062,3 +1081,37 @@ for (const [name, line, reason] of [
     assert.equal(s.relay().costUsd, 0);
   });
 }
+
+const SETTING = 'Turn on the setting for the new workflow.';
+
+test('what is left for a person goes into the note and the report, and nowhere public', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: answer('Adds new.txt.', '', 'Add the file', SETTING) }]);
+  const { id: task } = s.send();
+  s.run();
+  assert.equal(JSON.parse(readFileSync(join(s.dir, 'outbox', `${task}.json`), 'utf8')).forPerson, SETTING);
+  const [{ outcome, body }] = s.reports();
+  assert.equal(outcome, 'built');
+  assert.ok(body.includes(`For a person:\n\n${SETTING}`), body);
+  assert.doesNotMatch(s.git(join(s.dir, 'repo'), 'log', '-1', '--format=%B', `task/${task}`), /setting/);
+});
+
+for (const [name, forPerson, outcome] of [['something', SETTING, 'needs-person'], ['nothing', ' \n', 'unchanged']]) {
+  test(`a task without a change and with ${name} for a person ends as ${outcome}`, (t) => {
+    const s = setup(t, [{ out: answer('', '', 'Add the file', forPerson) }], { checks: [] });
+    s.send();
+    s.run();
+    assert.equal(s.reports()[0].outcome, outcome);
+    assert.equal(s.reports()[0].body.includes(SETTING), outcome === 'needs-person');
+  });
+}
+
+test('a secret in what is left for a person parks the change', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: answer('Adds new.txt.', '', 'Add the file', `Set ghp_${'a'.repeat(36)}`) }]);
+  s.send();
+  s.run();
+  const [{ outcome, subject, body }] = s.reports();
+  assert.equal(outcome, 'parked');
+  assert.match(subject, /secret/);
+  assert.doesNotMatch(body, /ghp_/);
+  assert.ok(!existsSync(join(s.dir, 'outbox')));
+});

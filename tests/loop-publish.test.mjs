@@ -114,7 +114,7 @@ async function setup(t, extra = {}) {
   const { id } = mail(['send', '--as', 'lead', '--to', 'relay', '--type', 'task', '--subject', 'Work'], 'Do it.');
 
   // What loop-run leaves behind.
-  const handOver = (files, { note = id, title = 'Change the app', message = 'Change the app', publicText = 'It does the thing.', workNotes = '' } = {}) => {
+  const handOver = (files, { note = id, title = 'Change the app', message = 'Change the app', publicText = 'It does the thing.', workNotes = '', forPerson } = {}) => {
     const branch = `task/${id}`;
     if (!git('build', 'branch', '--list', branch)) git('build', 'checkout', '-q', '-b', branch, 'origin/main');
     for (const [file, text] of Object.entries(files)) {
@@ -125,7 +125,7 @@ async function setup(t, extra = {}) {
     git('build', 'commit', '-q', '--allow-empty', '-m', message);
     mkdirSync(at('outbox'), { recursive: true });
     git('build', 'bundle', 'create', '-q', at('outbox', `${note}.bundle`), `origin/main..${branch}`);
-    writeFileSync(at('outbox', `${note}.json`), JSON.stringify({ id: note, thread: id, title, publicText, workNotes }));
+    writeFileSync(at('outbox', `${note}.json`), JSON.stringify({ id: note, thread: id, title, publicText, workNotes, forPerson }));
   };
   const run = async (name, config, path = process.env.PATH) => {
     const env = { PATH: path, HOME: dir };
@@ -1534,4 +1534,113 @@ test('an old note with only a summary is not published and goes back to the buil
   assert.equal(s.git('origin', 'branch', '--list', 'task/*'), '');
   assert.equal(s.fixes().length, 1);
   assert.match(s.fixes()[0].body, /no public text/);
+});
+
+const SETTING = 'Turn on the setting for the new workflow.';
+
+async function merge(s) {
+  s.hub.finish(s.branch, 'success');
+  await s.publish();
+  await s.publish();
+  return s.inbox('lead').at(-1);
+}
+
+test('a merge with something left for a person says so, and the text stays private', async (t) => {
+  const s = await setup(t, { reviewerTokenFile: 'token' });
+  await s.good({ 'app.txt': 'two\n' }, { forPerson: SETTING });
+  const { prompt } = JSON.parse(readFileSync(s.at('review-call.json'), 'utf8'));
+  assert.match(prompt, /<for-person-\w+>\s*Turn on the setting/);
+  assert.match(prompt, /missing[^\n]*does not belong/);
+  const report = await merge(s);
+  assert.equal(report.outcome, 'merged-needs-person');
+  assert.match(report.subject, /^Merged, a person has to act: /);
+  assert.ok(report.body.includes(SETTING), report.body);
+  assert.equal(s.hub.reviews[0].body, 'Approved by automated review.', 'the reviewer has read the text');
+  const published = JSON.stringify([s.hub.pulls, s.hub.reviews, s.hub.merges, s.hub.comments]) + s.git('origin', 'log', '--all', '-p');
+  assert.doesNotMatch(published, /Turn on the setting/);
+});
+
+for (const [name, forPerson] of [['an old note', undefined], ['an empty text', '']]) {
+  test(`${name} about a person leaves the merge as it was`, async (t) => {
+    const s = await setup(t);
+    await s.good({ 'app.txt': 'two\n' }, { forPerson });
+    assert.equal((await merge(s)).outcome, 'merged');
+  });
+}
+
+test('the reviewer is told when a note is from before the field for a person', async (t) => {
+  const s = await setup(t);
+  const promptFor = async (forPerson) => {
+    s.handOver({ 'app.txt': 'two\n' }, { forPerson });
+    s.claude(yes);
+    await s.review();
+    return JSON.parse(readFileSync(s.at('review-call.json'), 'utf8')).prompt;
+  };
+  const old = await promptFor(undefined);
+  assert.match(old, /no field for what a person still has to do[^\n]*no reason to refuse/);
+  assert.doesNotMatch(old, /for-person/);
+  for (const empty of ['', null]) {
+    const now = await promptFor(empty);
+    assert.match(now, /<for-person-(\w+)>\s*<\/for-person-\1>/);
+    assert.match(now, /blocking finding when something of that kind is missing/);
+  }
+});
+
+test('a change that is sent back and then has nothing left for a person is just merged', async (t) => {
+  const s = await setup(t);
+  await s.good({ 'app.txt': 'two\n' }, { forPerson: SETTING });
+  s.hub.finish(s.branch, 'failure');
+  await s.publish();
+  // The fake gives every run the same id, so the failed one has to go.
+  s.hub.runs = [];
+  await s.good({ 'app.txt': 'three\n' }, { note: s.fixes()[0].id, forPerson: '' });
+  assert.equal((await merge(s)).outcome, 'merged');
+});
+
+test('a newer version that stays on this machine does not lose what it left for a person', async (t) => {
+  const s = await setup(t, { askAlways: true });
+  await s.good({ 'app.txt': 'two\n' });
+  s.git('build', 'fetch', '-q', 'origin');
+  pushBranch(s, 'by-person.txt');
+  await s.good({ 'app.txt': 'three\n' }, { note: s.mail(['send', '--as', 'lead', '--to', 'relay', '--type', 'task', '--re', s.id, '--subject', 'More'], 'x').id, forPerson: SETTING });
+  assert.match(s.inbox('lead').at(-1).subject, /^Not pushed: /);
+  Object.assign(s.hub.pulls[0], { state: 'closed', merged: true });
+  await s.publish();
+  assert.equal(s.inbox('lead').at(-1).outcome, 'merged-needs-person');
+});
+
+test('a newer version that stays on this machine writes no state for a pull request that has none', async (t) => {
+  const s = await setup(t, { askAlways: true });
+  await s.good({ 'app.txt': 'two\n' });
+  rmSync(s.at('state', `${s.id}.json`));
+  s.git('build', 'fetch', '-q', 'origin');
+  pushBranch(s, 'by-person.txt');
+  const { id: more } = s.mail(['send', '--as', 'lead', '--to', 'relay', '--type', 'task', '--re', s.id, '--subject', 'More'], 'x');
+  const res = await s.good({ 'app.txt': 'three\n' }, { note: more, forPerson: SETTING });
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(s.inbox('lead').at(-1).subject, /^Not pushed: /);
+  assert.deepEqual(readdirSync(s.at('state')).filter((file) => file.endsWith('.json')), []);
+  const next = await s.publish();
+  assert.equal(next.status, 0, next.stderr);
+});
+
+// A commit of somebody else on the branch of the pull request.
+function pushBranch(s, file) {
+  s.git('build', 'checkout', '-q', '--detach', `origin/${s.branch}`);
+  writeFileSync(s.at('build', file), 'x\n');
+  s.git('build', 'add', '-A');
+  s.git('build', 'commit', '-qm', 'By a person');
+  s.git('build', 'push', '-q', 'origin', `HEAD:refs/heads/${s.branch}`);
+  s.git('build', 'checkout', '-q', s.branch);
+}
+
+test('a secret in what is left for a person keeps the change on this machine', async (t) => {
+  const s = await setup(t);
+  await s.good({ 'app.txt': 'two\n' }, { forPerson: `Set ghp_${'a'.repeat(36)}` });
+  assert.equal(s.hub.pulls.length, 0);
+  assert.equal(s.git('origin', 'branch', '--list', 'task/*'), '');
+  const [report] = s.inbox('lead');
+  assert.equal(report.outcome, 'needs-person');
+  assert.match(report.body, /secret/);
+  assert.doesNotMatch(report.body, /ghp_/);
 });
