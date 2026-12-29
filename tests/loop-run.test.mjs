@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -65,7 +65,9 @@ function setup(t, plan, extra = {}) {
   writeFileSync(join(dir, 'plan.json'), JSON.stringify(plan));
   writeFileSync(join(dir, 'run.json'), JSON.stringify({
     agent: 'relay', reportTo: 'lead', mail: 'mail', repo: 'repo', work: 'work', outbox: 'outbox',
-    claude: join(dir, 'claude.mjs'), checks: ['test -f new.txt'], retrySeconds: 0.05, ...extra,
+    claude: join(dir, 'claude.mjs'), checks: ['test -f new.txt'], retrySeconds: 0.05,
+    // So that no test waits because of the machine it runs on. The tests of this limit set their own.
+    minFreeGb: 0, ...extra,
   }));
   const mail = (args, input = '') => JSON.parse(execFileSync(process.execPath, [join(scripts, 'loop-mail.mjs'), ...args, '--root', join(dir, 'mail')], { input, encoding: 'utf8' }));
   mail(['init', '--agents', 'lead,relay,app,github', '--task-from', 'lead,github']);
@@ -80,8 +82,12 @@ function setup(t, plan, extra = {}) {
     started.push(child.pid);
     let stderr = '';
     child.stderr.on('data', (chunk) => (stderr += chunk));
-    const ended = new Promise((over) => child.on('close', (code, signal) => over({ code, signal, stderr })));
-    return { pid: child.pid, kill: (signal) => child.kill(signal), ended };
+    let over = false;
+    const ended = new Promise((resolve) => child.on('close', (code, signal) => {
+      over = true;
+      resolve({ code, signal, stderr });
+    }));
+    return { pid: child.pid, kill: (signal) => child.kill(signal), ended, log: () => stderr, over: () => over };
   };
   const until = async (ready) => {
     for (const end = Date.now() + 20_000; !ready(); ) {
@@ -1299,4 +1305,251 @@ test('stdout and stderr of a check stay in the order they were written', (t) => 
   s.send();
   s.run();
   assert.match(s.reports()[0].body, /one\ntwo\nthree/);
+});
+
+const fakeDisk = ['--import', fileURLToPath(new URL('./fake-disk.mjs', import.meta.url))];
+// Renamed into place, because the runner may be reading the file right now.
+function setFree(s, free) {
+  writeFileSync(join(s.dir, 'free.tmp'), JSON.stringify(free));
+  renameSync(join(s.dir, 'free.tmp'), join(s.dir, 'free.json'));
+}
+// A runner with a disk as large as the test says, and the limit of 2 GB that applies without a setting.
+function diskSetup(t, plan, free, extra = {}) {
+  const s = setup(t, plan, { minFreeGb: undefined, ...extra });
+  setFree(s, free);
+  return s;
+}
+const attempts = (s, task) => JSON.parse(readFileSync(receipt(s, task), 'utf8')).attempts;
+const finished = { write: { 'new.txt': 'hi\n' }, out: done() };
+
+test('with enough free space a task runs as usual', async (t) => {
+  const s = diskSetup(t, [finished], { '*': 2 });
+  s.send();
+  const res = await s.start(fakeDisk).ended;
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(s.relay().done, 1);
+});
+
+test('with too little free space a task waits unclaimed, names the folder and deletes nothing', async (t) => {
+  for (const name of ['work', 'repo', 'outbox', 'the temporary folder']) {
+    const s = diskSetup(t, [finished], {});
+    mkdirSync(join(s.dir, 'outbox'));
+    writeFileSync(join(s.dir, 'outbox', 'old'), 'kept');
+    const path = name === 'the temporary folder' ? '/tmp' : join(s.dir, name);
+    setFree(s, { [path]: 0.5 });
+    const { id: task } = s.send();
+    const runner = s.start(fakeDisk);
+    await s.until(() => waiting(s));
+    assert.ok(s.relay().beat.note.startsWith(`Only 0.50 GB free for ${name} (${path}`), s.relay().beat.note);
+    assert.equal(s.calls().length, 0);
+    assert.ok(!existsSync(receipt(s, task)), 'no attempt is counted');
+    assert.equal(readFileSync(join(s.dir, 'outbox', 'old'), 'utf8'), 'kept');
+    runner.kill('SIGTERM');
+    await runner.ended;
+  }
+});
+
+test('a folder that is not there yet is measured where it will be', async (t) => {
+  const s = diskSetup(t, [finished], {});
+  setFree(s, { [s.dir]: 0.5 });
+  s.send();
+  const runner = s.start(fakeDisk);
+  await s.until(() => waiting(s));
+  assert.match(s.relay().beat.note, /for outbox /);
+  runner.kill('SIGTERM');
+  await runner.ended;
+});
+
+test('a task goes on by itself when there is enough space again, and no attempt was counted', async (t) => {
+  const s = diskSetup(t, [finished], { '*': 1 });
+  const { id: task } = s.send();
+  const runner = s.start(fakeDisk);
+  await s.until(() => waiting(s));
+  setFree(s, {});
+  const res = await runner.ended;
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(s.relay().done, 1);
+  assert.equal(attempts(s, task), 1);
+});
+
+test('minFreeGb 0 switches the look at the free space off', async (t) => {
+  const s = diskSetup(t, [finished], { '*': 0 }, { minFreeGb: 0 });
+  s.send();
+  await s.start(fakeDisk).ended;
+  assert.equal(s.relay().done, 1);
+});
+
+test('a minFreeGb that is no number of 0 or more stops the start', (t) => {
+  for (const minFreeGb of [-1, '2', null]) {
+    const s = setup(t, [], { minFreeGb });
+    s.send();
+    const res = s.run();
+    assert.equal(res.status, 1, String(minFreeGb));
+    assert.match(res.stderr, /minFreeGb must be a number of 0 or more/);
+  }
+});
+
+test('the checks wait for space, also over a restart, which is no attempt', async (t) => {
+  // The builder leaves a disk that is nearly full.
+  const s = diskSetup(t, [{ write: { 'new.txt': 'hi\n', '../../free.json': '{"*":1}' }, out: done() }, { out: done() }], {}, { maxAttempts: 1, checks: ['touch "$HOME/checked"'] });
+  s.send();
+  const runner = s.start(fakeDisk);
+  await s.until(() => waiting(s));
+  await rounds();
+  assert.ok(!existsSync(join(s.dir, 'checked')));
+  runner.kill('SIGTERM');
+  await runner.ended;
+  setFree(s, {});
+  const res = await s.start(fakeDisk).ended;
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(s.relay().done, 1);
+  assert.ok(existsSync(join(s.dir, 'checked')));
+});
+
+test('the next attempt waits for space before it is claimed', async (t) => {
+  const s = diskSetup(t, [{ out: done() }, finished], {}, { checks: ['test -f new.txt || { echo \'{"*":1}\' > "$HOME/free.json"; exit 1; }'] });
+  const { id: task } = s.send();
+  const runner = s.start(fakeDisk);
+  await s.until(() => waiting(s));
+  assert.equal(attempts(s, task), 1);
+  assert.equal(s.calls().length, 1);
+  setFree(s, {});
+  await runner.ended;
+  assert.equal(s.relay().done, 1);
+  assert.equal(attempts(s, task), 2);
+});
+
+// Fails once with the words of a full disk, and leaves the disk as full as "free" says.
+const fullOnce = (free) => [`test -f "$HOME/failed" && exit 0; touch "$HOME/failed"; echo '${free}' > "$HOME/free.json"; echo 'write: No space left on device' >&2; exit 1`];
+
+test('a check that fails on a full disk is run again when there is space, and is no failed attempt', async (t) => {
+  const s = diskSetup(t, [finished], {}, { maxAttempts: 1, checks: fullOnce('{"/tmp":1}') });
+  const { id: task } = s.send();
+  const runner = s.start(fakeDisk);
+  await s.until(() => waiting(s));
+  assert.match(s.relay().beat.note, /for the temporary folder/);
+  assert.equal(s.relay().parked, 0);
+  setFree(s, {});
+  const res = await runner.ended;
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(s.relay().done, 1);
+  assert.equal(s.calls().length, 1, 'the builder was not asked again');
+  assert.equal(attempts(s, task), 1);
+  assert.ok(!existsSync(logOf(s, task)));
+});
+
+test('a check that only says the disk is full, with enough space, is a failed attempt', async (t) => {
+  for (const extra of [{}, { minFreeGb: 0 }]) {
+    const free = extra.minFreeGb === 0 ? '{"*":0}' : '{"*":2}';
+    const s = diskSetup(t, [finished], {}, { maxAttempts: 1, checks: fullOnce(free), ...extra });
+    s.send();
+    await s.start(fakeDisk).ended;
+    assert.equal(s.relay().parked, 1);
+    assert.match(s.reports()[0].body, /No space left on device/);
+  }
+});
+
+// Nothing can be written, neither by the runner nor by loop-mail.
+const FULL = { '*': 0, writesFail: true };
+const leftovers = (s) => ['work', 'mail/status', 'mail/receipts/relay'].flatMap((dir) => (existsSync(join(s.dir, dir)) ? readdirSync(join(s.dir, dir)) : [])).filter((name) => name.endsWith('.tmp'));
+const stateOf = (s, task) => JSON.parse(readFileSync(join(s.dir, 'work', `${task}.state.json`), 'utf8'));
+// Waits for some more failed rounds, which can only be seen in the log.
+async function failedRounds(s, runner) {
+  const seen = () => runner.log().split('free for work').length;
+  const before = seen();
+  await s.until(() => runner.over() || seen() > before + 3);
+  assert.ok(!runner.over(), `the runner has ended: ${runner.log()}`);
+}
+
+test('a check that fills the disk to the last byte is waited out, although nothing can be written meanwhile', async (t) => {
+  const s = diskSetup(t, [finished], {}, { maxAttempts: 1, checks: fullOnce(JSON.stringify(FULL)) });
+  const { id: task } = s.send();
+  const runner = s.start(fakeDisk);
+  await failedRounds(s, runner);
+  assert.match(runner.log(), /ENOSPC/);
+  assert.deepEqual(leftovers(s), []);
+  // A little room, but still below the limit: now it can say so.
+  setFree(s, { '*': 1 });
+  await s.until(() => waiting(s) && stateOf(s, task).paused);
+  setFree(s, {});
+  const res = await runner.ended;
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(s.relay().done, 1);
+  assert.equal(s.calls().length, 1, 'the builder was not asked again');
+  assert.equal(attempts(s, task), 1);
+});
+
+test('a wait that could be saved late is no attempt after a restart on a full disk', async (t) => {
+  const s = diskSetup(t, [finished, { out: done() }], {}, { maxAttempts: 1, checks: fullOnce(JSON.stringify(FULL)) });
+  const { id: task } = s.send();
+  const first = s.start(fakeDisk);
+  await failedRounds(s, first);
+  setFree(s, { '*': 1 });
+  await s.until(() => existsSync(join(s.dir, 'work', `${task}.state.json`)) && stateOf(s, task).paused);
+  first.kill('SIGTERM');
+  await first.ended;
+  setFree(s, FULL);
+  const second = s.start(fakeDisk);
+  await failedRounds(s, second);
+  setFree(s, {});
+  const res = await second.ended;
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(s.relay().done, 1);
+});
+
+test('a start on a full disk waits, also with an unread note in the mailbox', async (t) => {
+  const s = diskSetup(t, [finished], FULL);
+  s.send('note');
+  const { id: task } = s.send();
+  const runner = s.start(fakeDisk);
+  await failedRounds(s, runner);
+  assert.ok(!existsSync(receipt(s, task)));
+  // The lock can be written now, but there is still too little room to begin.
+  setFree(s, { '*': 1 });
+  await s.until(() => waiting(s) && existsSync(join(s.dir, 'work', 'runner.lock')));
+  setFree(s, FULL);
+  await failedRounds(s, runner);
+  setFree(s, {});
+  const res = await runner.ended;
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(s.relay().done, 2, 'the note and the task');
+  assert.equal(attempts(s, task), 1);
+  assert.deepEqual(leftovers(s), []);
+});
+
+test('the cost of a run that fills the disk is kept until it can be written', async (t) => {
+  const s = diskSetup(t, [{ ...finished, write: { ...finished.write, '../../free.json': JSON.stringify(FULL) } }], {}, { maxDayUsd: 10 });
+  const { id: task } = s.send();
+  const runner = s.start(fakeDisk);
+  await failedRounds(s, runner);
+  setFree(s, {});
+  const res = await runner.ended;
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(s.relay().done, 1);
+  assert.equal(s.relay().costUsd, 1);
+  assert.deepEqual(JSON.parse(readFileSync(join(s.dir, 'work', 'day-costs.run.json'), 'utf8')).costs.map((cost) => cost.usd), [1]);
+  assert.equal(attempts(s, task), 1);
+});
+
+test('a check that fails for another reason on a full disk is a failed attempt, and the runner waits before the next', async (t) => {
+  const checks = [`test -f "$HOME/failed" && exit 0; touch "$HOME/failed"; echo '${JSON.stringify(FULL)}' > "$HOME/free.json"; exit 1`];
+  const s = diskSetup(t, [finished, { out: done() }], {}, { checks });
+  const { id: task } = s.send();
+  const runner = s.start(fakeDisk);
+  await failedRounds(s, runner);
+  assert.equal(s.calls().length, 1);
+  setFree(s, {});
+  const res = await runner.ended;
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(s.relay().done, 1);
+  assert.equal(attempts(s, task), 2);
+  assert.match(s.calls()[1].prompt, /Your last attempt was refused/);
+});
+
+test('with minFreeGb 0 a full disk ends the runner with an error', async (t) => {
+  const s = diskSetup(t, [finished], FULL, { minFreeGb: 0 });
+  s.send();
+  const res = await s.start(fakeDisk).ended;
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /ENOSPC/);
 });

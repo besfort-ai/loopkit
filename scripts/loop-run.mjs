@@ -13,6 +13,7 @@ import { parseArgs, stripVTControlCharacters } from 'node:util';
 import { failureText } from './lib/check-output.mjs';
 import { askClaude } from './lib/claude.mjs';
 import { LIMIT_SUBJECT, dayBudget, limitMessage } from './lib/day-budget.mjs';
+import { isDiskFull, lowDisk, wrote } from './lib/disk.mjs';
 import { ID, hasSecret, writeAtomic } from './lib/files.mjs';
 import { DIFF, Unavailable, baseRef, cleanEnv, fence, findForbidden, git, loadConfig, mail, mustGit, mustNetworkGit, networkGit, oneLine, run, sleep, stopOnSignal } from './lib/proc.mjs';
 import { MAX_PUBLIC_TEXT, textProblem } from './lib/public-text.mjs';
@@ -37,6 +38,7 @@ const DEFAULTS = {
   retrySeconds: 300,
   maxRetrySeconds: 3600,
   stopSeconds: 10,
+  minFreeGb: 2,
 };
 const REQUIRED = ['agent', 'mail', 'repo', 'work', 'outbox', 'reportTo'];
 // The note in the outbox and a message in the mailbox hold 64 KB at most.
@@ -177,6 +179,9 @@ function noteFailure(config, thread, state, command, why, output) {
   return failureText(command, why, output);
 }
 
+// A check failed for lack of space. That says nothing about the work, so it runs again later.
+class DiskFull extends Error {}
+
 async function runChecks(config, tree, thread, state, result) {
   const cwd = tree.path;
   cleanSandboxStubs(tree);
@@ -196,7 +201,11 @@ async function runChecks(config, tree, thread, state, result) {
     if (res.code !== 0) {
       const why = res.timedOut ? `no result after ${config.checkMinutes} minutes` : `exit ${res.code}`;
       // Without colour codes, which also could hide a secret from the check for one.
-      return noteFailure(config, thread, state, check, why, stripVTControlCharacters(res.output));
+      const output = stripVTControlCharacters(res.output);
+      // The words alone are not enough, or a test could print them and be run forever.
+      const full = /no space left on device/i.test(output) && lowDisk(config);
+      if (full) throw new DiskFull(full);
+      return noteFailure(config, thread, state, check, why, output);
     }
   }
   return '';
@@ -233,25 +242,55 @@ function report(config, msg, type, subject, body, outcome, always) {
   }
 }
 
-// Returns why no call may start now, or null. reportTo hears of the limit once each time it is reached.
+// Shows what the runner does. On a full disk the old state stays until the next time, which is no reason to stop.
+const beat = (config, state, note = '') => wrote(() => mail(config, ['beat', '--state', state, '--note', oneLine(note)]));
+
+// For what is outside and not the task's fault: says so, and waits a little longer each time.
+function waiter(config) {
+  let seconds = config.retrySeconds;
+  return async (reason) => {
+    beat(config, 'waiting', reason);
+    await sleep(seconds);
+    seconds = Math.min(seconds * 2, config.maxRetrySeconds);
+  };
+}
+
+// Returns why no call may start now, or null. reportTo hears of the limit once each time it is reached, but
+// not before there is room to write the message and to remember that it was sent.
 function checkDay(config, day) {
-  day.tell((fact, until) => mail(config, ['send', '--to', config.reportTo, '--type', 'note', '--subject', LIMIT_SUBJECT], limitMessage('The runner', fact, until)));
+  if (!lowDisk(config)) day.tell((fact, until) => mail(config, ['send', '--to', config.reportTo, '--type', 'note', '--subject', LIMIT_SUBJECT], limitMessage('The runner', fact, until)));
   return day.check();
 }
 
 // Shows that the runner waits for money, and sleeps until it is time to look again.
 async function waitForMoney(config, { reason, until }) {
-  mail(config, ['beat', '--state', 'waiting', '--note', oneLine(reason)]);
+  beat(config, 'waiting', reason);
   await sleep(Math.min(config.pollSeconds, Math.max(0, (Date.parse(until) - Date.now()) / 1000) + 0.01));
 }
 
 async function handle(config, day, msg) {
   const statePath = join(config.work, `${msg.id}.state.json`);
   const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : { costUsd: 0, lastFailure: '' };
-  const save = () => writeAtomic(statePath, JSON.stringify(state) + '\n');
+  // Costs that are not in the file for the day yet.
+  let unbooked = 0;
+  const book = () => {
+    day.book(unbooked);
+    unbooked = 0;
+  };
+  // Whether "state" or a cost is only in memory, because there was no room to write it.
+  let unsaved = false;
+  const save = () => {
+    book();
+    writeAtomic(statePath, JSON.stringify(state) + '\n');
+    unsaved = false;
+  };
+  const trySave = () => {
+    unsaved = true;
+    return wrote(save);
+  };
   const readOnly = msg.type === 'question';
   let claimed = msg.state === 'claimed';
-  let retrySeconds = config.retrySeconds;
+  const waitFor = waiter(config);
   let tree;
   let warned = false;
   // Every attempt fetches again, but one line per task is enough.
@@ -303,17 +342,34 @@ async function handle(config, day, msg) {
     return end('parked', subject, work.secret ? fitReport(fact, '', work.text) : fitReport(before, text, work.text), 'parked', work.text);
   };
 
-  // For what is outside and not the task's fault: says so, and waits a little longer each time.
-  const waitFor = async (reason) => {
-    mail(config, ['beat', '--state', 'waiting', '--note', oneLine(reason)]);
-    await sleep(retrySeconds);
-    retrySeconds = Math.min(retrySeconds * 2, config.maxRetrySeconds);
+  // Also writes what could not be saved before. Within a claim, a restart while waiting must not count as an attempt.
+  // On a full disk that can't be saved at first, so each round tries it again.
+  const waitForSpace = async (withinClaim, reason = lowDisk(config)) => {
+    if (!reason && !unsaved) return;
+    for (; reason; reason = lowDisk(config)) {
+      if (withinClaim && !state.paused) {
+        state.paused = true;
+        unsaved = true;
+      }
+      if (unsaved) trySave();
+      console.error(`${new Date().toISOString()} ${msg.id} ${reason}`);
+      await waitFor(reason);
+    }
+    if (withinClaim) state.paused = false;
+    if (withinClaim || unsaved) save();
+    beat(config, 'working', msg.subject);
+  };
+
+  // For a save within a claim that must not get lost. When there is no room for it, it waits for some.
+  const saveOrWait = async () => {
+    if (!trySave()) await waitForSpace(true);
   };
 
   for (;;) {
+    await waitForSpace(false);
     const claim = mail(config, ['claim', msg.id, ...(claimed ? ['--resume'] : [])]);
     claimed = true;
-    // A claim after a restart that happened while waiting for money is no attempt.
+    // A claim after a restart that happened while waiting for money or space is no attempt.
     if (state.paused) {
       state.free = (state.free ?? 0) + 1;
       state.paused = false;
@@ -345,14 +401,14 @@ async function handle(config, day, msg) {
         const blocked = checkDay(config, day);
         if (blocked) {
           state.paused = true;
-          save();
-          await waitForMoney(config, blocked);
+          if (trySave()) await waitForMoney(config, blocked);
+          else await waitForSpace(true);
           continue;
         }
         if (state.paused) {
           state.paused = false;
-          save();
-          mail(config, ['beat', '--state', 'working', '--note', oneLine(msg.subject)]);
+          await saveOrWait();
+          beat(config, 'working', msg.subject);
         }
         const granted = Math.min(budget, day.left());
         const history = mail(config, ['thread', msg.id]).filter((m) => m.id <= msg.id);
@@ -362,7 +418,11 @@ async function handle(config, day, msg) {
           cwd: tree.path,
           prompt,
           budget: granted,
-          spent: day.book,
+          // At once, because a stop ends the program right after this. Without room the next save writes it.
+          spent: (usd) => {
+            unbooked += usd;
+            wrote(book);
+          },
           schema: RESULT_SCHEMA,
           minutes: config.taskMinutes,
           model,
@@ -372,9 +432,9 @@ async function handle(config, day, msg) {
         // Cut off by the limit for the day, not by the one for the task. The work stays, and goes on later.
         if (result.kind === 'over-budget' && granted < budget) {
           // All that was granted counts as used, also when the reported cost says a little less.
-          day.book(granted - result.costUsd);
+          unbooked += Math.max(0, granted - result.costUsd);
           state.costUsd += result.costUsd;
-          save();
+          await saveOrWait();
           tree.note = `${tree.note} The work was stopped in the middle. Its changes are still here, check them first.`.trim();
           continue;
         }
@@ -384,7 +444,7 @@ async function handle(config, day, msg) {
         }
       }
       state.costUsd += result.costUsd;
-      save();
+      await saveOrWait();
       // Says so at once when this call has reached the limit for the day.
       checkDay(config, day);
       if (result.kind !== 'unavailable') break;
@@ -402,7 +462,16 @@ async function handle(config, day, msg) {
     if (result.kind === 'done') {
       if (readOnly) return end('done', result.title, fullText(result));
       state.lastText = refusedText(result);
-      state.lastFailure = await runChecks(config, tree, msg.thread, state, result);
+      for (let full; ; ) {
+        await waitForSpace(true, full);
+        try {
+          state.lastFailure = await runChecks(config, tree, msg.thread, state, result);
+          break;
+        } catch (err) {
+          if (!(err instanceof DiskFull)) throw err;
+          full = err.message;
+        }
+      }
       if (!state.lastFailure) {
         cleanSandboxStubs(tree);
         mustGit(tree.path, ['add', '--all']);
@@ -421,14 +490,16 @@ async function handle(config, day, msg) {
       // This attempt has no text, and the one of an earlier attempt doesn't belong to this reason.
       state.lastText = '';
     }
-    save();
+    // This attempt counts. Without room the wait before the next one saves it.
+    trySave();
   }
 }
 
-function nextMessage(config) {
+// "full" says that the disk has too little room. Then nothing is written, and the notes are marked as read later.
+function nextMessage(config, full) {
   const inbox = mail(config, ['inbox']);
   for (const msg of inbox.messages) {
-    if (msg.type === 'task' || msg.type === 'question') continue;
+    if (full || msg.type === 'task' || msg.type === 'question') continue;
     // Answers and notes are read as part of their thread, they start no work of their own.
     mail(config, ['claim', msg.id, ...(msg.state === 'claimed' ? ['--resume'] : [])]);
     mail(config, ['finish', msg.id, '--state', 'done', '--note', 'read']);
@@ -478,11 +549,32 @@ async function main() {
   const { values } = parseArgs({ options: { config: { type: 'string' }, once: { type: 'boolean' } } });
   if (!values.config) throw new Error('usage: loop-run --config loop.run.json [--once]');
   const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['mail', 'repo', 'work', 'outbox'] });
+  if (!(typeof config.minFreeGb === 'number' && config.minFreeGb >= 0)) throw new Error('minFreeGb must be a number of 0 or more');
   stopOnSignal(config);
-  lock(config);
+  let waitFor = waiter(config);
+  for (;;) {
+    try {
+      lock(config);
+      break;
+    } catch (err) {
+      // On a full disk there is no room even for the lock.
+      const full = isDiskFull(err) && lowDisk(config);
+      if (!full) throw err;
+      console.error(`${new Date().toISOString()} ${full}`);
+      await waitFor(full);
+    }
+  }
   const day = dayBudget(config, join(config.work, 'day-costs.run.json'));
   for (;;) {
-    const { stopped, msg } = nextMessage(config);
+    const full = lowDisk(config);
+    const { stopped, msg } = nextMessage(config, full);
+    // Before the claim too, for the same reasons as the limit for the day below.
+    if (msg && full) {
+      console.error(`${new Date().toISOString()} ${msg.id} ${full}`);
+      await waitFor(full);
+      continue;
+    }
+    waitFor = waiter(config);
     // Before the claim, so that waiting is no attempt and STOP still keeps the task from starting.
     const blocked = msg && checkDay(config, day);
     if (blocked) {
@@ -490,11 +582,11 @@ async function main() {
       continue;
     }
     if (msg) {
-      mail(config, ['beat', '--state', 'working', '--note', oneLine(msg.subject)]);
+      beat(config, 'working', msg.subject);
       const outcome = await handle(config, day, msg);
       console.log(`${new Date().toISOString()} ${outcome} ${msg.id} ${oneLine(msg.subject)}`);
     } else {
-      mail(config, ['beat', '--state', stopped ? 'stopped' : 'idle']);
+      beat(config, stopped ? 'stopped' : 'idle');
     }
     if (values.once) return;
     if (!msg) await sleep(config.pollSeconds);
