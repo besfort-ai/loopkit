@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import test from 'node:test';
+import { hangingGit } from './hanging-git.mjs';
 
 const scripts = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts');
 const TEST = 'one\ntwo\nthree\nfour\nok\n';
@@ -142,7 +143,7 @@ console.log(${JSON.stringify(JSON.stringify({ is_error: false, total_cost_usd: 0
     chmodSync(at('claude.mjs'), 0o755);
   };
   const publish = (path) => run('loop-publish.mjs', 'publish.json', path);
-  const review = () => run('loop-review.mjs', 'review.json');
+  const review = (path) => run('loop-review.mjs', 'review.json', path);
   const branch = `task/${id}`;
   return {
     id, at, git, hub, mail, handOver, claude, publish, review, branch,
@@ -1337,4 +1338,62 @@ test('askPaths and askAlways that can not be meant are refused at the start', as
     assert.equal(res.status, 1);
     assert.match(res.stderr, reason);
   }
+});
+
+test('a push that never answers is ended with an error without the token, and tried again', async (t) => {
+  const s = await setup(t, { networkMinutes: 0.01 });
+  s.handOver({ 'app.txt': 'two\n' });
+  s.claude(yes);
+  await s.review();
+  const git = hangingGit(t, s.at(), 'push');
+  const res = await s.publish(git.path);
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /git push gave no answer within 0\.01 minutes/);
+  const beat = s.mail(['status']).agents.github.beat;
+  assert.equal(beat.state, 'trouble');
+  assert.match(beat.note, /git push gave no answer/);
+  for (const secret of ['tok\n', 'Authorization', Buffer.from('x-access-token:tok').toString('base64')]) {
+    assert.ok(!`${res.stdout}${res.stderr}${beat.note}`.includes(secret));
+  }
+  assert.ok(git.helpers().length, 'git had a helper');
+  assert.deepEqual(git.left(), []);
+  assert.equal(s.hub.pulls.length, 0);
+  git.answer();
+  const again = await s.publish(git.path);
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(s.hub.pulls.length, 1);
+});
+
+test('a review whose fetch never answers gives no verdict and is done later', async (t) => {
+  const s = await setup(t, { networkMinutes: 0.01 });
+  s.handOver({ 'app.txt': 'two\n' });
+  s.claude(yes);
+  const git = hangingGit(t, s.at(), 'fetch');
+  const res = await s.review(git.path);
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /git fetch gave no answer within 0\.01 minutes/);
+  assert.ok(!existsSync(s.at('verdicts', `${s.id}.json`)));
+  assert.deepEqual(git.left(), []);
+  git.answer();
+  const again = await s.review(git.path);
+  assert.equal(again.status, 0, again.stderr);
+  assert.match(again.stdout, / approved /);
+});
+
+test('a stop also ends a push that is still waiting', async (t) => {
+  const s = await setup(t);
+  s.handOver({ 'app.txt': 'two\n' });
+  s.claude(yes);
+  await s.review();
+  const git = hangingGit(t, s.at(), 'push');
+  const child = spawn(process.execPath, [join(scripts, 'loop-publish.mjs'), '--config', s.at('publish.json'), '--once'], { env: { PATH: git.path, HOME: s.at() }, stdio: 'ignore' });
+  t.after(() => child.kill('SIGKILL'));
+  const ended = new Promise((over) => child.on('close', (code, signal) => over({ code, signal })));
+  for (const end = Date.now() + 20_000; !git.helpers().length; ) {
+    assert.ok(Date.now() < end, 'the push did not start');
+    await new Promise((over) => setTimeout(over, 20));
+  }
+  child.kill('SIGTERM');
+  assert.deepEqual(await ended, { code: 0, signal: null });
+  assert.deepEqual(git.left(), []);
 });

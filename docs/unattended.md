@@ -37,11 +37,22 @@ lead ──task──▶ mailbox ──▶ loop-run ──bundle──▶ loop-r
 - Before a task starts, all branches are fetched, and those deleted at the origin go. So a task can begin from `origin/<branch>` without network or sign-in. Its worktree still begins at the newest `main`. If only the other branches can't be fetched, the log says so once and the task goes on.
 - The costs are the estimates Claude Code reports, not your bill.
 - A usage limit or an outage isn't an attempt. The runner waits and tries again.
+- A fetch or push that never answers is ended, see [below](#commands-that-use-the-network).
 - `forbidden` holds patterns that must not become public, such as ticket numbers. Keep this file out of the public repository.
 - Optional model routing: set `effort` (`low`, `medium`, `high`), `escalateModel` (for example `"opus"`), `escalateEffort`, and `escalatePattern` (a regex that ignores case). A new task starts on `model` (default `"sonnet"`) with `effort`. When `escalateModel` is set, it is used with `escalateEffort`:
   - from the second attempt on, for example after a failed check.
   - from the first attempt on for a task that follows another task in the same thread, such as a fix after a review or an update to `main`.
   - from the first attempt on when `escalatePattern` matches the subject or body of the current message or of any earlier task in the thread. Only messages that may give instructions count. Results, and anything from an agent that may not hand out tasks, never choose the model.
+
+## Commands that use the network
+
+`networkMinutes` (default 10) is the time a git fetch or push gets in `loop-run`, `loop-review` and `loop-publish`. Set it in the settings of each. After that the command is ended, together with the programs it started, such as `ssh`. The error names the command, for example `git push gave no answer within 10 minutes`, and holds no address or token.
+
+It means that something was unavailable, and is not a failed attempt of the task:
+
+- `loop-run` shows `waiting` and the error in its status, waits and tries again. If only the fetch of the other branches gets no answer, the task goes on.
+- `loop-review` writes the error to its log, writes no verdict and tries again in its next round.
+- `loop-publish` shows `trouble` and the error in its status and tries again in its next round.
 
 ## loop-review
 
@@ -104,11 +115,11 @@ Only the publisher keeps to these settings. GitHub doesn't know about them. In a
 
 Create a file named `STOP` in the mailbox. Running tasks finish, new ones don't start.
 
-To stop `loop-run` or `loop-review` without waiting for the task, press Ctrl+C or send it SIGTERM. It asks Claude and the programs Claude started to end. What is left when Claude has ended, or after `stopSeconds` (10), it ends by force. Then it leaves.
+To stop `loop-run`, `loop-review` or `loop-publish` without waiting for the work in progress, press Ctrl+C or send it SIGTERM. It asks a running Claude or git fetch or push, and the programs these started, to end. What is left when they have ended, or after `stopSeconds` (10), it ends by force. Then it leaves.
 
 - It deletes no folder. The next start of `loop-run` goes on with the files that are there, and the stop counts as an attempt. `loop-review` starts the review again.
 - It finds the programs with `ps`. Without `ps` it ends only Claude's own process group. It never finds a program that runs in a process group of its own and whose parent has ended, such as a daemon.
-- A git command that is running, for example a slow fetch, ends first when only the program itself gets the signal. Ctrl+C in a terminal ends it too.
+- A git command that doesn't use the network ends first when only the program itself gets the signal. Ctrl+C in a terminal ends it too.
 
 ## What this does not do
 

@@ -59,19 +59,37 @@ export function mail(config, args, input = '') {
   return JSON.parse(res.stdout);
 }
 
+// Hooks are off because the model can write to the repo's hook folder.
+const gitArgs = (args) => ['-c', 'core.hooksPath=/dev/null', ...args];
+const gitEnvironment = (env) => cleanEnv({ GIT_TERMINAL_PROMPT: '0', ...env });
+// Only the last line break goes, because a file name may start or end with a space.
+const gitResult = (code, stdout, stderr) => ({ ok: code === 0, out: stdout.replace(/\n$/, ''), err: stderr.trim() });
+
 export function git(cwd, args, env = {}, input = '') {
-  // Hooks are off because the model can write to the repo's hook folder.
-  const res = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
-    cwd,
-    encoding: 'utf8',
-    input,
-    env: cleanEnv({ GIT_TERMINAL_PROMPT: '0', ...env }),
-    maxBuffer: 256 * 1024 * 1024,
-  });
+  const res = spawnSync('git', gitArgs(args), { cwd, encoding: 'utf8', input, env: gitEnvironment(env), maxBuffer: 256 * 1024 * 1024 });
   // Cut off, for example without memory. That says nothing about the question git was asked.
   if (res.status === null) throw new Error(`git was cut off: ${res.error?.message ?? res.signal}`);
-  // Only the last line break goes, because a file name may start or end with a space.
-  return { ok: res.status === 0, out: res.stdout.replace(/\n$/, ''), err: res.stderr.trim() };
+  return gitResult(res.status, res.stdout, res.stderr);
+}
+
+// Something outside didn't answer. That says nothing about the task, so it is tried again later.
+export class Unavailable extends Error {}
+
+// For a command that talks to another machine, such as fetch or push. That one may never answer, so it gets
+// config.networkMinutes. Then it is ended together with what it started, for example ssh. "args" begins with the
+// name of the command. Only that name goes into the error, because the rest can hold an address with a token.
+export async function networkGit({ networkMinutes }, cwd, args, env = {}) {
+  const res = await run('git', gitArgs(args), { cwd, env: gitEnvironment(env), minutes: networkMinutes });
+  if (res.timedOut) return { ok: false, timedOut: true, out: '', err: `git ${args[0]} gave no answer within ${networkMinutes} minutes` };
+  if (res.code === null) throw new Error(`git was cut off: ${res.stderr.trim()}`);
+  return gitResult(res.code, res.stdout, res.stderr);
+}
+
+export async function mustNetworkGit(config, cwd, args, env) {
+  const res = await networkGit(config, cwd, args, env);
+  if (res.timedOut) throw new Unavailable(res.err);
+  if (!res.ok) throw new Error(`git ${args[0]}: ${tail(res.err)}`);
+  return res.out;
 }
 
 export function mustGit(cwd, args, env, input) {

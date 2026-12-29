@@ -12,7 +12,7 @@ import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { askClaude } from './lib/claude.mjs';
 import { ID, hasSecret, writeAtomic } from './lib/files.mjs';
-import { DIFF, baseRef, cleanEnv, fence, findForbidden, git, loadConfig, mail, mustGit, oneLine, run, sleep, stopOnSignal, tail } from './lib/proc.mjs';
+import { DIFF, Unavailable, baseRef, cleanEnv, fence, findForbidden, git, loadConfig, mail, mustGit, mustNetworkGit, networkGit, oneLine, run, sleep, stopOnSignal, tail } from './lib/proc.mjs';
 
 const DEFAULTS = {
   base: 'main',
@@ -28,6 +28,7 @@ const DEFAULTS = {
   maxAttempts: 3,
   taskMinutes: 120,
   checkMinutes: 30,
+  networkMinutes: 10,
   pollSeconds: 60,
   retrySeconds: 300,
   maxRetrySeconds: 3600,
@@ -47,19 +48,19 @@ const RESULT_SCHEMA = {
 };
 
 // Brings every branch, so that a task can begin from one without network or sign-in. Returns what went wrong.
-function fetchBranches(config) {
-  const res = git(config.repo, ['fetch', '--quiet', '--no-tags', '--prune', 'origin', '+refs/heads/*:refs/remotes/origin/*']);
+async function fetchBranches(config) {
+  const res = await networkGit(config, config.repo,['fetch', '--quiet', '--no-tags', '--prune', 'origin', '+refs/heads/*:refs/remotes/origin/*']);
   return res.ok ? '' : `could not fetch the other branches: ${oneLine(res.err)}`;
 }
 
-function prepareWorktree(config, thread, warn) {
+async function prepareWorktree(config, thread, warn) {
   // This folder is deleted at the end, so its name must never lead anywhere else.
   if (!ID.test(thread)) throw new Error('bad thread id');
   const path = join(config.work, thread);
   const branch = `task/${thread}`;
-  mustGit(config.repo, ['fetch', '--quiet', 'origin', config.base]);
+  await mustNetworkGit(config, config.repo, ['fetch', '--quiet', 'origin', config.base]);
   // On its own, because a task needs the base but can do without the others.
-  const problem = fetchBranches(config);
+  const problem = await fetchBranches(config);
   if (problem) warn(problem);
   if (existsSync(path)) return { path, branch, note: 'An earlier attempt was cut off or refused. Its changes are still here, check them first.' };
   mkdirSync(config.work, { recursive: true });
@@ -226,13 +227,30 @@ async function handle(config, msg) {
     return outcome;
   };
 
+  // For what is outside and not the task's fault: says so, and waits a little longer each time.
+  const waitFor = async (reason) => {
+    mail(config, ['beat', '--state', 'waiting', '--note', oneLine(reason)]);
+    await sleep(retrySeconds);
+    retrySeconds = Math.min(retrySeconds * 2, config.maxRetrySeconds);
+  };
+
   for (;;) {
     const claim = mail(config, ['claim', msg.id, ...(claimed ? ['--resume'] : [])]);
     claimed = true;
     if (claim.attempts > config.maxAttempts) {
       return end('parked', `Parked after ${config.maxAttempts} attempts: ${msg.subject}`, state.lastFailure || 'The run was cut off each time.');
     }
-    tree = prepareWorktree(config, msg.thread, warnOnce);
+    // Within this claim, so that waiting is not counted as an attempt.
+    for (;;) {
+      try {
+        tree = await prepareWorktree(config, msg.thread, warnOnce);
+        break;
+      } catch (err) {
+        if (!(err instanceof Unavailable)) throw err;
+        console.error(`${new Date().toISOString()} ${msg.id} ${err.message}`);
+        await waitFor(err.message);
+      }
+    }
     let result;
     for (;;) {
       const budget = config.maxTaskUsd - state.costUsd;
@@ -256,9 +274,7 @@ async function handle(config, msg) {
       state.costUsd += result.costUsd;
       save();
       if (result.kind !== 'unavailable') break;
-      mail(config, ['beat', '--state', 'waiting', '--note', oneLine(result.reason)]);
-      await sleep(retrySeconds);
-      retrySeconds = Math.min(retrySeconds * 2, config.maxRetrySeconds);
+      await waitFor(result.reason);
     }
     if (result.kind === 'over-budget') {
       return end('parked', `Parked at the money limit: ${msg.subject}`, `Spent about USD ${state.costUsd.toFixed(2)} of ${config.maxTaskUsd}.`);

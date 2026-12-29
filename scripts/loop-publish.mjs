@@ -15,9 +15,9 @@ import { parseArgs } from 'node:util';
 import { writeAtomic } from './lib/files.mjs';
 import { github } from './lib/github.mjs';
 import { OUTBOX_DEFAULTS, changedFiles, cleanName, collect, fetchBase, inspect, isOutdated, mainChanged, matchesPath, meetingPoint, readRegular, unpack } from './lib/outbox.mjs';
-import { git, loadConfig, mail, mustGit, oneLine, sleep, tail } from './lib/proc.mjs';
+import { git, loadConfig, mail, mustGit, mustNetworkGit, oneLine, sleep, stopOnSignal, tail } from './lib/proc.mjs';
 
-const DEFAULTS = { ...OUTBOX_DEFAULTS, requiredChecks: [], askPaths: [], askAlways: false, reviewerTokenFile: '', pollSeconds: 60 };
+const DEFAULTS = { ...OUTBOX_DEFAULTS, requiredChecks: [], askPaths: [], askAlways: false, reviewerTokenFile: '', pollSeconds: 60, networkMinutes: 10, stopSeconds: 10 };
 const REQUIRED = ['agent', 'builder', 'reportTo', 'mail', 'outbox', 'verdicts', 'repo', 'state', 'slug', 'tokenFile'];
 const MAX_VERDICT = 256 * 1024;
 const MAX_NAMES = 50;
@@ -90,7 +90,7 @@ function reviewedCommit(config, note, sha, { start, at }) {
 async function publish(config, gh, file) {
   const { note, digest, bundle } = collect(config, file, join(config.state, 'incoming'));
   try {
-    const work = unpack(config, note, bundle);
+    const work = await unpack(config, note, bundle);
     const problem = inspect(config, note, work);
     if (problem) {
       tell(config, config.reportTo, 'result', note.id, `Not published: ${note.title}`, `The change stays on this machine because ${problem}.`);
@@ -124,7 +124,7 @@ async function publish(config, gh, file) {
     const text = { title: note.title, body: `${forPerson && `${forPerson}\n\n`}${note.summary}\n\n---\nWritten and reviewed by automated agents.` };
     // The text first: if GitHub fails here, nothing is half done.
     if (open) await gh.rest('PATCH', `/pulls/${open.number}`, text);
-    mustGit(config.repo, ['push', '--quiet', remote(config), `${sha}:refs/heads/${note.branch}`], gh.gitEnv());
+    await mustNetworkGit(config, config.repo, ['push','--quiet', remote(config), `${sha}:refs/heads/${note.branch}`], gh.gitEnv());
     mustGit(config.repo, ['update-ref', publishedRef(note), sha]);
     const { number } = open ?? (await gh.rest('POST', '/pulls', { ...text, head: note.branch, base: config.base }));
     if (config.reviewerTokenFile) {
@@ -219,10 +219,10 @@ async function leaveToPerson(config, gh, pr, now, forPerson) {
     tell(config, config.reportTo, 'result', pr.id, `Needs a person: ${pr.title}`, `${now.html_url}\n${forPerson}`);
     keep({ asked: true });
   }
-  fetchBase(config);
+  await fetchBase(config);
   const head = now.head.sha;
   if (!git(config.repo, ['cat-file', '-e', `${head}^{commit}`]).ok) {
-    mustGit(config.repo, ['fetch', '--quiet', '--no-tags', remote(config), `refs/heads/task/${pr.thread}`], gh.gitEnv());
+    await mustNetworkGit(config, config.repo, ['fetch', '--quiet', '--no-tags', remote(config), `refs/heads/task/${pr.thread}`], gh.gitEnv());
   }
   // What a person already merged from main is part of the branch and needs no word.
   const known = [pr.main, head];
@@ -298,7 +298,7 @@ async function follow(config, gh, pr) {
   // The rules of the repository decide too. The names above make sure that a missing rule doesn't mean no tests.
   const green = runs.some((run) => run.conclusion === 'success') && runs.every((run) => ['success', 'skipped', 'neutral'].includes(run.conclusion));
   if (!green || now.mergeable_state !== 'clean') return waits;
-  fetchBase(config);
+  await fetchBase(config);
   if (isOutdated(config, pr.sha, pr)) {
     askForUpdate(config, pr);
     sentBack();
@@ -355,6 +355,7 @@ async function main() {
   if (typeof askAlways !== 'boolean') throw new Error(`askAlways in ${values.config} has to be true or false`);
   for (const dir of ['handled', 'closed']) mkdirSync(join(config.state, dir), { recursive: true });
   const gh = github(config);
+  stopOnSignal(config);
   for (;;) {
     const failures = await pass(config, gh);
     if (values.once) process.exit(failures ? 1 : 0);
