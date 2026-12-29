@@ -85,7 +85,7 @@ function chooseModel(config, msg, attempt) {
 // Sandboxed command runners (such as bubblewrap) can leave 0-byte untracked mount stubs at the
 // repository root after the agent exits. Remove those empty stubs before staging so they never
 // enter a commit; non-empty or already-tracked files are never touched.
-const SANDBOX_STUB = /^(\.env(\..+)?|\.gitmodules|\.npmrc|\.yarnrc(\.yml)?|bunfig\.toml|package(-lock)?\.json|pnpm-lock\.yaml|yarn\.lock)$/;
+const SANDBOX_STUB = /^(\.env(\..+)?|\.bash_profile|\.bashrc|\.gitconfig|\.gitmodules|\.idea|\.mcp\.json|\.npmrc|\.profile|\.ripgreprc|\.vscode|\.yarnrc(\.yml)?|\.zprofile|\.zshrc|bunfig\.toml|package(-lock)?\.json|pnpm-lock\.yaml|yarn\.lock)$/;
 
 function cleanSandboxStubs(tree) {
   const untracked = mustGit(tree.path, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean);
