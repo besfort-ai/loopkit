@@ -10,9 +10,10 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync } f
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { askClaude } from './lib/claude.mjs';
+import { LIMIT_SUBJECT, dayBudget, limitMessage } from './lib/day-budget.mjs';
 import { hasSecret, writeAtomic } from './lib/files.mjs';
 import { OUTBOX_DEFAULTS, collect, inspect, meetingPoint, unpack } from './lib/outbox.mjs';
-import { DIFF, baseRef, fence, findForbidden, git, loadConfig, mustGit, sleep, stopOnSignal } from './lib/proc.mjs';
+import { DIFF, baseRef, fence, findForbidden, git, loadConfig, mail, mustGit, oneLine, sleep, stopOnSignal } from './lib/proc.mjs';
 import { textProblem } from './lib/public-text.mjs';
 
 const DEFAULTS = {
@@ -97,7 +98,16 @@ function chooseReviewModel(config, sha, start, lines) {
   return needsFull ? { model: config.model, effort: config.effort } : { model: config.smallModel, effort: config.smallEffort || config.effort };
 }
 
-async function review(config, note, bundle) {
+// The mailbox is optional for the reviewer. Without it, only the log says that it waits.
+function checkDay(config, day, id) {
+  day.tell((fact, until) => {
+    console.error(`${new Date().toISOString()} waiting: ${fact}. Goes on at ${until}`);
+    if (day.mail) mail(config, ['send', '--to', config.reportTo, '--type', 'note', '--subject', LIMIT_SUBJECT], limitMessage('The reviewer', fact, until));
+  });
+  return day.check(id, config.maxReviewUsd);
+}
+
+async function review(config, day, note, bundle) {
   const sha = await unpack(config, note, bundle);
   const main = mustGit(config.repo, ['rev-parse', '--verify', baseRef(config)]);
   const problem = inspect(config, note, sha);
@@ -116,6 +126,13 @@ async function review(config, note, bundle) {
     return { approve: false, text: `The change is ${kb} KB. The limit for one review is ${config.maxDiffKb} KB. Split it into smaller tasks.` };
   }
 
+  const blocked = checkDay(config, day, note.id);
+  if (blocked) {
+    day.blocked = blocked;
+    return null;
+  }
+  const granted = Math.min(config.maxReviewUsd, day.left());
+
   const tree = join(config.work, note.id);
   git(config.repo, ['worktree', 'remove', '--force', tree]);
   rmSync(tree, { recursive: true, force: true });
@@ -126,7 +143,8 @@ async function review(config, note, bundle) {
     const result = await askClaude(config, {
       cwd: tree,
       prompt: buildPrompt(config, note, diff),
-      budget: config.maxReviewUsd,
+      budget: granted,
+      spent: day.book,
       schema: VERDICT_SCHEMA,
       minutes: config.reviewMinutes,
       model,
@@ -135,6 +153,13 @@ async function review(config, note, bundle) {
       args: ['--restricted', '--safe-mode', '--permission-mode', 'dontAsk', '--tools', 'Read,Grep,Glob'],
     });
     if (result.kind === 'unavailable') return null;
+    // Cut off by the limit for the day, which says nothing about the change. So there is no verdict yet.
+    if (result.kind === 'over-budget' && granted < config.maxReviewUsd) {
+      day.book(granted - result.costUsd);
+      day.markShort(note.id);
+      day.blocked = checkDay(config, day, note.id);
+      return null;
+    }
     if (result.kind !== 'answer') return { approve: false, text: `The review gave no result (${result.kind}).`, costUsd: result.costUsd };
     const approve = result.answer.approve && !result.answer.findings.some((f) => f.blocking);
     const text = asText(result.answer);
@@ -149,7 +174,7 @@ async function review(config, note, bundle) {
 // Saves reading every old bundle again each minute. A changed file has a new ctime.
 const fingerprint = (config, file) => [file, file.replace(/json$/, 'bundle')].map((name) => lstatSync(join(config.outbox, name)).ctimeMs).join();
 
-async function pass(config, seen) {
+async function pass(config, day, seen) {
   let failures = 0;
   const files = existsSync(config.outbox) ? readdirSync(config.outbox).filter((f) => f.endsWith('.json')).sort() : [];
   for (const file of files) {
@@ -163,7 +188,7 @@ async function pass(config, seen) {
           seen.set(file, now);
           continue;
         }
-        const verdict = await review(config, note, bundle);
+        const verdict = await review(config, day, note, bundle);
         if (!verdict) continue;
         writeAtomic(path, JSON.stringify({ digest, at: new Date().toISOString(), ...verdict }, null, 2) + '\n');
         console.log(`${new Date().toISOString()} ${note.id} ${verdict.approve ? 'approved' : 'refused'} USD ${(verdict.costUsd ?? 0).toFixed(4)}`);
@@ -181,12 +206,23 @@ async function pass(config, seen) {
 async function main() {
   const { values } = parseArgs({ options: { config: { type: 'string' }, once: { type: 'boolean' } } });
   if (!values.config) throw new Error('usage: loop-review --config loop.review.json [--once]');
-  const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['outbox', 'verdicts', 'repo', 'work'] });
+  const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['outbox', 'verdicts', 'repo', 'work', 'mail'] });
   mkdirSync(config.work, { recursive: true });
   stopOnSignal(config);
+  const day = dayBudget(config, join(config.work, 'day-costs.review.json'));
+  if (day.limit !== undefined) {
+    const given = ['agent', 'mail', 'reportTo'].filter((key) => config[key]);
+    if (given.length && given.length < 3) throw new Error('for messages about the money limit, set agent, mail and reportTo together');
+    day.mail = given.length === 3;
+  }
   const seen = new Map();
   for (;;) {
-    const failures = await pass(config, seen);
+    day.blocked = null;
+    const failures = await pass(config, day, seen);
+    // Says so when the reviews of this round have reached the limit for the day.
+    checkDay(config, day);
+    if (day.blocked) console.error(`${new Date().toISOString()} waiting: ${day.blocked.reason}`);
+    if (day.mail) mail(config, ['beat', '--state', day.blocked ? 'waiting' : 'idle', ...(day.blocked ? ['--note', oneLine(day.blocked.reason)] : [])]);
     if (values.once) process.exit(failures ? 1 : 0);
     await sleep(config.pollSeconds);
   }

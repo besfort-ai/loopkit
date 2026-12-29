@@ -6,7 +6,8 @@ import { cleanEnv, run, tail } from './proc.mjs';
 //   failed       it ran, but without a usable answer
 //   over-budget  the money limit ended it. "text" is the last text of the model, if there is one
 //   unavailable  usage limit, outage or sign-in: says nothing about the task, so try again later
-export async function askClaude(config, { cwd, prompt, budget, schema, minutes, model, effort, args: extra }) {
+// "spent" gets the reported cost of each run, also of one that a stop cuts off.
+export async function askClaude(config, { cwd, prompt, budget, schema, minutes, model, effort, args: extra, spent = () => {} }) {
   const chosenEffort = effort ?? config.effort;
   const args = [
     '-p',
@@ -25,12 +26,18 @@ export async function askClaude(config, { cwd, prompt, budget, schema, minutes, 
     if (process.env[key]) secret[key] = process.env[key];
   }
   const env = cleanEnv({ ...secret, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1' });
-  const res = await run(config.claude, args, { cwd, env, input: prompt, minutes });
-  let data = null;
-  try {
-    data = JSON.parse(res.stdout);
-  } catch {}
-  const costUsd = Number(data?.total_cost_usd) || 0;
+  const parse = (stdout) => {
+    try {
+      return JSON.parse(stdout);
+    } catch {
+      return null;
+    }
+  };
+  const costOf = (data) => Number(data?.total_cost_usd) || 0;
+  const res = await run(config.claude, args, { cwd, env, input: prompt, minutes, onStopped: (stdout) => spent(costOf(parse(stdout))) });
+  const data = parse(res.stdout);
+  const costUsd = costOf(data);
+  spent(costUsd);
   if (res.timedOut) return { kind: 'failed', costUsd, reason: `no result after ${minutes} minutes` };
   if (!data) return { kind: 'failed', costUsd, reason: tail(res.stderr || res.stdout || `exit ${res.code}`) };
   if (data.is_error && data.terminal_reason === 'api_error') return { kind: 'unavailable', costUsd, reason: tail(String(data.result)) };

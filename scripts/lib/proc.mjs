@@ -137,7 +137,7 @@ function addGroupsBelow(groups) {
 
 // Runs a program in its own process group. A timeout or a stop also ends what it started, as far as
 // addGroupsBelow() finds it: first with SIGTERM, then with SIGKILL.
-export function run(command, args, { cwd, env, input = '', minutes, shell = false }) {
+export function run(command, args, { cwd, env, input = '', minutes, shell = false, onStopped }) {
   return new Promise((done) => {
     const child = spawn(command, args, { cwd, env, shell, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
     const out = [];
@@ -176,11 +176,17 @@ export function run(command, args, { cwd, env, input = '', minutes, shell = fals
       if (lastCall) addGroupsBelow(groups);
       kill('SIGKILL');
       running.delete(end);
+      const text = (chunks) => Buffer.concat(chunks).toString('utf8');
       if (stopping) {
+        // The last chance to note something about this run, because nobody gets its result.
+        try {
+          onStopped?.(text(out));
+        } catch (e) {
+          console.error(`could not note the stopped run: ${e.message}`);
+        }
         if (!running.size) process.exit(0);
         return;
       }
-      const text = (chunks) => Buffer.concat(chunks).toString('utf8');
       done({ code, timedOut, stdout: text(out), stderr: text(err) + problem });
     };
     child.on('error', (e) => finish(null, e.message));

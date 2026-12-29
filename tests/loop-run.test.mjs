@@ -1115,3 +1115,134 @@ test('a secret in what is left for a person parks the change', (t) => {
   assert.doesNotMatch(body, /ghp_/);
   assert.ok(!existsSync(join(s.dir, 'outbox')));
 });
+
+const DAY = 24 * 60 * 60_000;
+const LIMIT = { maxDayUsd: 10, pollSeconds: 0.05 };
+const ledger = (s) => join(s.dir, 'work', 'day-costs.run.json');
+const costs = (s) => JSON.parse(readFileSync(ledger(s), 'utf8')).costs;
+// As if this money had been spent "age" milliseconds ago.
+const spent = (s, usd, age = 0) => {
+  mkdirSync(join(s.dir, 'work'), { recursive: true });
+  writeFileSync(ledger(s), JSON.stringify({ costs: [{ at: Date.now() - age, usd }] }));
+};
+const age = (s, ms) => {
+  const data = JSON.parse(readFileSync(ledger(s), 'utf8'));
+  writeFileSync(ledger(s), JSON.stringify({ ...data, costs: data.costs.map((cost) => ({ ...cost, at: cost.at - ms })) }));
+};
+const receipt = (s, task) => join(s.dir, 'mail', 'receipts', 'relay', `${task}.json`);
+const budgetOf = (call) => call.args[call.args.indexOf('--max-budget-usd') + 1];
+const waiting = (s) => s.relay().beat?.state === 'waiting';
+const rounds = () => new Promise((over) => setTimeout(over, 800));
+
+test('with the money for the day used up a task waits unclaimed, and reportTo hears it once', async (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: done() }], LIMIT);
+  spent(s, 10);
+  const { id: task } = s.send();
+  const runner = s.start();
+  await s.until(() => waiting(s));
+  await rounds();
+  assert.equal(s.calls().length, 0);
+  assert.ok(!existsSync(receipt(s, task)), 'no attempt is counted');
+  assert.match(s.relay().beat.note, /USD 10\.00 for 24 hours is used up.*\d{4}-\d\d-\d\dT\d\d:\d\d/);
+  assert.equal(s.reports().length, 1);
+  assert.equal(s.reports()[0].type, 'note');
+  assert.equal(s.reports()[0].outcome, undefined);
+  assert.match(s.reports()[0].body, /estimates/);
+  runner.kill('SIGTERM');
+  await runner.ended;
+  const again = s.start();
+  await rounds();
+  assert.equal(s.calls().length, 0, 'a restart forgets nothing');
+  assert.equal(s.reports().length, 1);
+  again.kill('SIGTERM');
+  await again.ended;
+});
+
+test('a task goes on by itself when the oldest cost is 24 hours old', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: done() }], LIMIT);
+  spent(s, 10, DAY - 3000);
+  s.send();
+  const res = s.run();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.relay().done, 1);
+  assert.deepEqual(costs(s).map((cost) => cost.usd), [1], 'the old cost is dropped');
+});
+
+test('running out of the money for the day in the middle is waiting, and keeps the work', async (t) => {
+  const cut = { is_error: true, subtype: 'error_max_budget_usd', total_cost_usd: 0.5 };
+  const s = setup(t, [{ out: done() }, { write: { 'new.txt': 'hi\n' }, out: cut }, { out: done() }], { ...LIMIT, maxDayUsd: 1.5, maxAttempts: 2 });
+  const { id: task } = s.send();
+  const runner = s.start();
+  await s.until(() => waiting(s));
+  assert.deepEqual(s.calls().map(budgetOf), ['1.50', '0.50']);
+  assert.equal(s.relay().parked, 0);
+  assert.equal(readFileSync(join(s.dir, 'work', task, 'new.txt'), 'utf8'), 'hi\n');
+  runner.kill('SIGTERM');
+  await runner.ended;
+  age(s, DAY);
+  const res = s.run();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.relay().done, 1, 'the restart while waiting was no attempt');
+  assert.equal(budgetOf(s.calls()[2]), '1.50');
+  assert.match(s.calls()[2].prompt, /changes are still here/);
+});
+
+test('the smaller of the money for the task and for the day counts', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: done() }], { ...LIMIT, maxTaskUsd: 2 });
+  spent(s, 1);
+  s.send();
+  s.run();
+  assert.equal(budgetOf(s.calls()[0]), '2.00');
+  assert.deepEqual(costs(s).map((cost) => cost.usd), [1, 1]);
+});
+
+test('a task that uses up its own money is parked, also with a limit for the day', (t) => {
+  const s = setup(t, [{ out: { is_error: true, subtype: 'error_max_budget_usd', total_cost_usd: 5 } }], LIMIT);
+  s.send();
+  s.run();
+  assert.equal(s.relay().parked, 1);
+  assert.match(s.reports()[0].subject, /money limit/);
+});
+
+test('what Claude reports for a run that a stop cut off counts too', async (t) => {
+  const s = setup(t, [], LIMIT);
+  writeFileSync(join(s.dir, 'claude.mjs'), `#!/usr/bin/env node
+import { writeFileSync } from 'node:fs';
+process.on('SIGTERM', () => process.stdout.write(JSON.stringify({ total_cost_usd: 0.7 }), () => process.exit()));
+writeFileSync(process.env.HOME + '/ready', '.');
+setInterval(() => {}, 1000);
+`);
+  s.send();
+  const runner = s.start();
+  await s.until(() => existsSync(join(s.dir, 'ready')));
+  runner.kill('SIGTERM');
+  await runner.ended;
+  assert.deepEqual(costs(s).map((cost) => cost.usd), [0.7]);
+});
+
+test('a limit for the day that is no number above 0 stops the start', (t) => {
+  for (const maxDayUsd of [0, -1, '5', null]) {
+    const s = setup(t, [], { maxDayUsd });
+    s.send();
+    const res = s.run();
+    assert.equal(res.status, 1, String(maxDayUsd));
+    assert.match(res.stderr, /maxDayUsd must be a number above 0/);
+    assert.equal(s.calls().length, 0);
+  }
+});
+
+test('without a limit for the day no costs are recorded', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: done() }]);
+  s.send();
+  s.run();
+  assert.equal(s.relay().done, 1);
+  assert.ok(!existsSync(ledger(s)));
+});
+
+test('reportTo hears of the limit as soon as a task reaches it', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: done() }], { ...LIMIT, maxDayUsd: 1 });
+  s.send();
+  s.run();
+  assert.equal(s.relay().done, 1);
+  assert.deepEqual(s.reports().map((m) => m.type), ['note', 'result']);
+});

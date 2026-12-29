@@ -71,6 +71,21 @@ A note from an older version has only a `summary`. It is not published: `loop-pu
   - from the first attempt on for a task that follows another task in the same thread, such as a fix after a review or an update to `main`.
   - from the first attempt on when `escalatePattern` matches the subject or body of the current message or of any earlier task in the thread. Only messages that may give instructions count. Results, and anything from an agent that may not hand out tasks, never choose the model.
 
+## A limit for one day
+
+`maxTaskUsd` and `maxReviewUsd` limit one task and one review, not their sum. Set `maxDayUsd` in the settings of `loop-run` or `loop-review`, for example `"maxDayUsd": 20`, to limit what that program spends in any 24 hours. Without it nothing changes. A value that isn't a number above 0 (at least 0.01) stops the start.
+
+- It counts the cost that Claude Code reports for each run of this program: tasks that are finished, parked or refused, runs that a time limit or a stop cut off, and reviews. These are estimates, not your bill. A run that ends without reporting a cost, for example at a power cut, isn't counted.
+- The costs are kept in `work`, in `day-costs.run.json` or `day-costs.review.json`, so a restart forgets nothing. What was spent before you set `maxDayUsd` isn't counted.
+- Each program has its own limit. With USD 20 for both, they can spend USD 40 together. A limit for everything belongs into your Claude account.
+- Before each call to Claude the program looks at what is left, and a call gets no more than that. With nothing left it shows `waiting` with the reason and the time when the oldest cost falls out, and goes on by itself then. No task is parked for it and no attempt is counted. `STOP` keeps a task that hasn't started from starting.
+- A run that uses up what is left of the day is waiting too, not over the money limit of the task. `loop-run` keeps the files and goes on with them later. What the run cost still counts for `maxTaskUsd`.
+- A review that the day limit cut off gives no verdict. It starts again when `maxReviewUsd` is free, or all of `maxDayUsd` if that is less.
+- Keep `maxDayUsd` well above `maxTaskUsd` and `maxReviewUsd`. A review that needs more than `maxDayUsd` never gets a verdict.
+- `reportTo` gets one message of type `note`, without an outcome, each time the limit is reached.
+
+`loop-review` needs no mailbox. Without one it says in its log that it waits. For the message and a status, give it an agent of its own in the mailbox (in `--agents` for `loop-mail init`, or added to `agents` in the `mail.json` of a mailbox you already have) and set `agent`, `mail` and `reportTo` in its settings, all three. Its OS user then needs to write the folder of that agent and its status.
+
 ## Unfinished work
 
 When a task is parked at `maxTaskUsd`, after `maxAttempts` or by the agent itself, `loop-run` commits the work to the local branch of the task, `task/<id>`, in `repo`. Nothing is pushed or handed over, and Claude isn't called again. The report says:
@@ -211,4 +226,4 @@ To stop `loop-run`, `loop-review` or `loop-publish` without waiting for the work
 - A removed test file is refused by rule. A test that was only weakened has to be caught by the review.
 - GitHub doesn't know about the review. The publisher enforces it, so keep the token away from every other program.
 - The programs don't sandbox the agent. The virtual machine and the OS users do that.
-- There is no limit for all tasks together. Set one in your Claude account if you want it.
+- There is no money limit over all programs together. `maxDayUsd` [limits one program](#a-limit-for-one-day) by estimates. Set a limit for everything in your Claude account.
