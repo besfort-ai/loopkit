@@ -73,6 +73,16 @@ A note from an older version has only a `summary`. It is not published: `loop-pu
   - from the first attempt on for a task that follows another task in the same thread, such as a fix after a review or an update to `main`.
   - from the first attempt on when `escalatePattern` matches the subject or body of the current message or of any earlier task in the thread. Only messages that may give instructions count. Results, and anything from an agent that may not hand out tasks, never choose the model.
 
+## A full disk
+
+A full disk makes checks fail although the work is fine. So `loop-run` looks at the free space of `work`, `repo`, `outbox` and the temporary folder of the checks (`TMPDIR`, or `/tmp`) before it starts an attempt and before the checks. `minFreeGb` says how many GB (1024³ bytes) each of them needs. The default is 2, and 0 switches it off. Any other value that isn't a number of 0 or more stops the start.
+
+- With less, it shows `waiting` with the folder and how much is free, and looks again, a little later each time. No attempt is counted and Claude isn't called.
+- A check that fails with `No space left on device` in its output is not a failed attempt either, if one of these folders is below `minFreeGb` when the check ends. The checks run again when there is room. With enough space it is a failed attempt like any other, so a test can't use these words to run forever.
+- When there is no space left at all, it can't write its own files either. It keeps waiting, says so on stderr, and tries in each round again to show `waiting` and to save that it waits. Until then the mailbox shows the state from before. This also holds for a start: without room for its lock file it waits. If it is stopped before it could save that it waits, the attempt counts.
+- It only waits like this while one of the four folders is below `minFreeGb`. A mailbox on a full disk of its own, or any full disk with `minFreeGb` 0, still ends it with an error. So does a git command that finds the disk full in the middle of an attempt.
+- It deletes nothing. Make room yourself, and give a small temporary folder, such as a `tmpfs` of less than 2 GB, a lower `minFreeGb`.
+
 ## A limit for one day
 
 `maxTaskUsd` and `maxReviewUsd` limit one task and one review, not their sum. Set `maxDayUsd` in the settings of `loop-run` or `loop-review`, for example `"maxDayUsd": 20`, to limit what that program spends in any 24 hours. Without it nothing changes. A value that isn't a number above 0 (at least 0.01) stops the start.

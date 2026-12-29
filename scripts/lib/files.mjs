@@ -1,5 +1,5 @@
 // Small file helpers shared by the loop scripts.
-import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, renameSync, rmSync, writeSync } from 'node:fs';
+import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { dirname } from 'node:path';
 
@@ -24,12 +24,13 @@ export function writeAtomic(path, text, { exclusive = false } = {}) {
   const tmp = `${path}.${randomBytes(4).toString('hex')}.tmp`;
   const fd = openSync(tmp, 'wx', 0o644);
   try {
-    writeSync(fd, text);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  try {
+    try {
+      // Not writeSync(), which may write only a part when the disk becomes full, without an error.
+      writeFileSync(fd, text);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
     // link() fails when the target exists, rename() replaces it. Both are atomic.
     if (exclusive) linkSync(tmp, path);
     else renameSync(tmp, path);
