@@ -114,7 +114,7 @@ async function setup(t, extra = {}) {
   const { id } = mail(['send', '--as', 'lead', '--to', 'relay', '--type', 'task', '--subject', 'Work'], 'Do it.');
 
   // What loop-run leaves behind.
-  const handOver = (files, { note = id, title = 'Change the app', message = 'Change the app', summary = 'It does the thing.' } = {}) => {
+  const handOver = (files, { note = id, title = 'Change the app', message = 'Change the app', publicText = 'It does the thing.', workNotes = '' } = {}) => {
     const branch = `task/${id}`;
     if (!git('build', 'branch', '--list', branch)) git('build', 'checkout', '-q', '-b', branch, 'origin/main');
     for (const [file, text] of Object.entries(files)) {
@@ -125,7 +125,7 @@ async function setup(t, extra = {}) {
     git('build', 'commit', '-q', '--allow-empty', '-m', message);
     mkdirSync(at('outbox'), { recursive: true });
     git('build', 'bundle', 'create', '-q', at('outbox', `${note}.bundle`), `origin/main..${branch}`);
-    writeFileSync(at('outbox', `${note}.json`), JSON.stringify({ id: note, thread: id, title, summary }));
+    writeFileSync(at('outbox', `${note}.json`), JSON.stringify({ id: note, thread: id, title, publicText, workNotes }));
   };
   const run = async (name, config, path = process.env.PATH) => {
     const env = { PATH: path, HOME: dir };
@@ -901,8 +901,8 @@ const refusals = {
   'a test moved without one of its lines': [{ 'tests/app.test.js': null, 'tests/b.test.js': TEST.replace('four\n', '') }, {}, /removes tests/],
   'a secret': [{ 'app.txt': `ghp_${'a'.repeat(36)}\n` }, {}, /secret/],
   'an internal code in the text': [{ 'app.txt': 'cloud path (PROJ-12)\n' }, {}, /internal notes \(PROJ-12\)/],
-  'a text that switches the tests off': [{ 'app.txt': 'two\n' }, { title: 'Change the app [skip ci]' }, /skip the tests/],
-  'a summary that switches the tests off': [{ 'app.txt': 'two\n' }, { summary: 'It does the thing.\nskip-checks: true' }, /skip the tests/],
+  'a title that switches the tests off': [{ 'app.txt': 'two\n' }, { title: 'Change the app [skip ci]' }, /skip the tests/],
+  'a public text that switches the tests off': [{ 'app.txt': 'two\n' }, { publicText: 'It does the thing.\nskip-checks: true' }, /skip the tests/],
   'an internal code in the title': [{ 'app.txt': 'two\n' }, { title: 'Finish PROJ-9' }, /internal notes/],
 };
 for (const [name, [files, options, reason]] of Object.entries(refusals)) {
@@ -1438,4 +1438,100 @@ test('a result that the mailbox refuses keeps its outcome', async (t) => {
   Object.assign(s.hub.pulls[0], { state: 'closed', merged: true });
   await s.publish();
   assert.deepEqual(s.inbox('lead').map((m) => [m.subject, m.outcome]), [['A change needs a look', 'merged']]);
+});
+
+const NOTES = 'The browser tests did not run here.\nStill to do: rotate the key for task #41.';
+
+test('work notes never reach the commit, the pull request, its review or the merge', async (t) => {
+  const s = await setup(t, { reviewerTokenFile: 'revtoken' });
+  writeFileSync(s.at('revtoken'), 'revtok\n');
+  s.handOver({ 'app.txt': 'two\n' }, { publicText: 'Says two instead of one.\n\nTested by the app tests.', workNotes: NOTES });
+  s.claude({ ...yes, summary: 'Fine, although the browser tests did not run.' });
+  await s.review();
+  const res = await s.publish();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.git('origin', 'log', '-1', '--format=%B', s.branch), 'Change the app\n\nSays two instead of one.\n\nTested by the app tests.');
+  assert.equal(s.hub.pulls[0].title, 'Change the app');
+  assert.equal(s.hub.pulls[0].body, 'Says two instead of one.\n\nTested by the app tests.\n\n---\nWritten and reviewed by automated agents.');
+  assert.equal(s.hub.reviews[0].body, 'Approved by automated review.');
+  s.hub.finish(s.branch, 'success');
+  await s.publish();
+  assert.equal(s.hub.merges.length, 1);
+  assert.doesNotMatch(JSON.stringify([s.hub.pulls, s.hub.reviews, s.hub.merges, s.hub.comments]), /browser|rotate/);
+});
+
+test('a review text that itself reads like work notes is not posted, also when the note has none', async (t) => {
+  const s = await setup(t, { reviewerTokenFile: 'revtoken' });
+  writeFileSync(s.at('revtoken'), 'revtok\n');
+  s.handOver({ 'app.txt': 'two\n' }, { workNotes: '' });
+  s.claude({ ...yes, summary: 'The linter could not start in the sandbox.' });
+  await s.review();
+  const res = await s.publish();
+  assert.equal(res.status, 0, res.stderr);
+  assert.deepEqual(s.hub.reviews.map((review) => review.body), ['Approved by automated review.']);
+});
+
+test('the reviewer sees title, public text and work notes, each as what it is', async (t) => {
+  const s = await setup(t);
+  s.handOver({ 'app.txt': 'two\n' }, { publicText: 'Says two instead of one.', workNotes: NOTES });
+  s.claude(yes);
+  await s.review();
+  const { prompt } = JSON.parse(readFileSync(s.at('review-call.json'), 'utf8'));
+  assert.match(prompt, /<title-(\w+)>\nChange the app\n<\/title-\1>/);
+  assert.match(prompt, /<public-text-(\w+)>\nSays two instead of one\.\n<\/public-text-\1>/);
+  assert.match(prompt, /<work-notes-(\w+)>\nThe browser tests did not run here\.\n[^<]*<\/work-notes-\1>/);
+  assert.match(prompt, /becomes public/);
+  assert.match(prompt, /breaks/);
+});
+
+for (const [name, options, found] of [
+  ['work notes in the public text', { publicText: 'Says two.\n\n## Left behind\nAn old file.' }, /Left behind/],
+  ['work notes in the title', { title: 'Change the app (queue #7)' }, /queue #7/],
+  ['a public text that is too long', { publicText: 'a'.repeat(1501) }, /1501 characters/],
+]) {
+  test(`${name} goes back to the builder, also with a yes from the reviewer`, async (t) => {
+    const s = await setup(t);
+    s.handOver({ 'app.txt': 'two\n' }, options);
+    s.claude(yes);
+    await s.review();
+    assert.ok(!existsSync(s.at('review-call.json')), 'no review is paid for');
+    // A yes that did not look at the text must not be enough for the publisher.
+    const [file] = readdirSync(s.at('verdicts'));
+    const verdict = JSON.parse(readFileSync(s.at('verdicts', file), 'utf8'));
+    writeFileSync(s.at('verdicts', file), JSON.stringify({ ...verdict, approve: true }));
+    const res = await s.publish();
+    assert.equal(res.status, 0, res.stderr);
+    await s.publish();
+    assert.equal(s.hub.pulls.length, 0);
+    assert.equal(s.git('origin', 'branch', '--list', 'task/*'), '');
+    assert.equal(s.fixes().length, 1);
+    assert.match(s.fixes()[0].body, found);
+  });
+}
+
+test('a yes does not count for another public text', async (t) => {
+  const s = await setup(t);
+  s.handOver({ 'app.txt': 'two\n' });
+  s.claude(yes);
+  await s.review();
+  const path = s.at('outbox', `${s.id}.json`);
+  writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), publicText: 'Something else.' }));
+  await s.publish();
+  assert.equal(s.hub.pulls.length, 0);
+});
+
+test('an old note with only a summary is not published and goes back to the builder for a public text', async (t) => {
+  const s = await setup(t);
+  s.handOver({ 'app.txt': 'two\n' });
+  const path = s.at('outbox', `${s.id}.json`);
+  writeFileSync(path, JSON.stringify({ id: s.id, thread: s.id, title: 'Change the app', summary: 'Old report.' }));
+  s.claude(yes);
+  assert.equal((await s.review()).status, 0);
+  const res = await s.publish();
+  assert.equal(res.status, 0, res.stderr);
+  await s.publish();
+  assert.equal(s.hub.pulls.length, 0);
+  assert.equal(s.git('origin', 'branch', '--list', 'task/*'), '');
+  assert.equal(s.fixes().length, 1);
+  assert.match(s.fixes()[0].body, /no public text/);
 });
