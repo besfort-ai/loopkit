@@ -11,6 +11,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, r
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { askClaude } from './lib/claude.mjs';
+import { LIMIT_SUBJECT, dayBudget, limitMessage } from './lib/day-budget.mjs';
 import { ID, hasSecret, writeAtomic } from './lib/files.mjs';
 import { DIFF, Unavailable, baseRef, cleanEnv, fence, findForbidden, git, loadConfig, mail, mustGit, mustNetworkGit, networkGit, oneLine, run, sleep, stopOnSignal, tail } from './lib/proc.mjs';
 import { MAX_PUBLIC_TEXT, textProblem } from './lib/public-text.mjs';
@@ -208,7 +209,19 @@ function report(config, msg, type, subject, body, outcome, always) {
   }
 }
 
-async function handle(config, msg) {
+// Returns why no call may start now, or null. reportTo hears of the limit once each time it is reached.
+function checkDay(config, day) {
+  day.tell((fact, until) => mail(config, ['send', '--to', config.reportTo, '--type', 'note', '--subject', LIMIT_SUBJECT], limitMessage('The runner', fact, until)));
+  return day.check();
+}
+
+// Shows that the runner waits for money, and sleeps until it is time to look again.
+async function waitForMoney(config, { reason, until }) {
+  mail(config, ['beat', '--state', 'waiting', '--note', oneLine(reason)]);
+  await sleep(Math.min(config.pollSeconds, Math.max(0, (Date.parse(until) - Date.now()) / 1000) + 0.01));
+}
+
+async function handle(config, day, msg) {
   const statePath = join(config.work, `${msg.id}.state.json`);
   const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : { costUsd: 0, lastFailure: '' };
   const save = () => writeAtomic(statePath, JSON.stringify(state) + '\n');
@@ -264,7 +277,14 @@ async function handle(config, msg) {
   for (;;) {
     const claim = mail(config, ['claim', msg.id, ...(claimed ? ['--resume'] : [])]);
     claimed = true;
-    if (claim.attempts > config.maxAttempts) {
+    // A claim after a restart that happened while waiting for money is no attempt.
+    if (state.paused) {
+      state.free = (state.free ?? 0) + 1;
+      state.paused = false;
+      save();
+    }
+    const attempt = claim.attempts - (state.free ?? 0);
+    if (attempt > config.maxAttempts) {
       const why = state.lastFailure || 'The run was cut off each time.';
       return park(`Parked after ${config.maxAttempts} attempts: ${msg.subject}`, { why, text: state.lastText });
     }
@@ -286,19 +306,42 @@ async function handle(config, msg) {
       const budget = config.maxTaskUsd - state.costUsd;
       if (budget < 0.01) result = { kind: 'over-budget', costUsd: 0 };
       else {
+        const blocked = checkDay(config, day);
+        if (blocked) {
+          state.paused = true;
+          save();
+          await waitForMoney(config, blocked);
+          continue;
+        }
+        if (state.paused) {
+          state.paused = false;
+          save();
+          mail(config, ['beat', '--state', 'working', '--note', oneLine(msg.subject)]);
+        }
+        const granted = Math.min(budget, day.left());
         const history = mail(config, ['thread', msg.id]).filter((m) => m.id <= msg.id);
         const prompt = buildPrompt(config, msg, history, tree, state.lastFailure, draft.note);
-        const { model, effort } = chooseModel(config, msg, history, claim.attempts);
+        const { model, effort } = chooseModel(config, msg, history, attempt);
         result = await askClaude(config, {
           cwd: tree.path,
           prompt,
-          budget,
+          budget: granted,
+          spent: day.book,
           schema: RESULT_SCHEMA,
           minutes: config.taskMinutes,
           model,
           effort,
           args: readOnly ? ['--permission-mode', 'dontAsk', '--tools', 'Read,Grep,Glob'] : ['--permission-mode', 'auto'],
         });
+        // Cut off by the limit for the day, not by the one for the task. The work stays, and goes on later.
+        if (result.kind === 'over-budget' && granted < budget) {
+          // All that was granted counts as used, also when the reported cost says a little less.
+          day.book(granted - result.costUsd);
+          state.costUsd += result.costUsd;
+          save();
+          tree.note = `${tree.note} The work was stopped in the middle. Its changes are still here, check them first.`.trim();
+          continue;
+        }
         if (result.kind === 'answer') {
           const { state: kind, title, publicText = '', workNotes = '', forPerson = '' } = result.answer;
           result = { ...result, kind, title: oneLine(title), publicText, workNotes: shorten(workNotes.trim()), forPerson: shorten(forPerson.trim(), MAX_FOR_PERSON) };
@@ -306,6 +349,8 @@ async function handle(config, msg) {
       }
       state.costUsd += result.costUsd;
       save();
+      // Says so at once when this call has reached the limit for the day.
+      checkDay(config, day);
       if (result.kind !== 'unavailable') break;
       await waitFor(result.reason);
     }
@@ -399,11 +444,18 @@ async function main() {
   const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['mail', 'repo', 'work', 'outbox'] });
   stopOnSignal(config);
   lock(config);
+  const day = dayBudget(config, join(config.work, 'day-costs.run.json'));
   for (;;) {
     const { stopped, msg } = nextMessage(config);
+    // Before the claim, so that waiting is no attempt and STOP still keeps the task from starting.
+    const blocked = msg && checkDay(config, day);
+    if (blocked) {
+      await waitForMoney(config, blocked);
+      continue;
+    }
     if (msg) {
       mail(config, ['beat', '--state', 'working', '--note', oneLine(msg.subject)]);
-      const outcome = await handle(config, msg);
+      const outcome = await handle(config, day, msg);
       console.log(`${new Date().toISOString()} ${outcome} ${msg.id} ${oneLine(msg.subject)}`);
     } else {
       mail(config, ['beat', '--state', stopped ? 'stopped' : 'idle']);

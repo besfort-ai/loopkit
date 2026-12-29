@@ -1644,3 +1644,68 @@ test('a secret in what is left for a person keeps the change on this machine', a
   assert.match(report.body, /secret/);
   assert.doesNotMatch(report.body, /ghp_/);
 });
+
+const reviewLedger = (s) => s.at('revwork', 'day-costs.review.json');
+const reviewSettings = (s, more) => writeFileSync(s.at('review.json'), JSON.stringify({ ...JSON.parse(readFileSync(s.at('review.json'), 'utf8')), ...more }));
+const aDayLater = (s) => {
+  const data = JSON.parse(readFileSync(reviewLedger(s), 'utf8'));
+  writeFileSync(reviewLedger(s), JSON.stringify({ ...data, costs: data.costs.map((cost) => ({ ...cost, at: cost.at - 24 * 60 * 60_000 })) }));
+};
+
+test('reviews alone use up the money for the day, and the next one waits', async (t) => {
+  const s = await setup(t);
+  reviewSettings(s, { maxDayUsd: 0.5, agent: 'github', mail: 'mail', reportTo: 'lead' });
+  s.handOver({ 'app.txt': 'two\n' });
+  s.claude(yes);
+  await s.review();
+  assert.equal(s.inbox('lead').filter((m) => m.type === 'note').length, 1, 'told as soon as it is reached');
+  const call = () => JSON.parse(readFileSync(s.at('review-call.json'), 'utf8'));
+  assert.equal(call().args[call().args.indexOf('--max-budget-usd') + 1], '0.50');
+  rmSync(s.at('review-call.json'));
+  const second = '20260101T000000000Z-0123abcd';
+  s.handOver({ 'app.txt': 'three\n' }, { note: second });
+  const res = await s.review();
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stderr, /waiting: .*used up/);
+  await s.review();
+  assert.ok(!existsSync(s.at('review-call.json')));
+  assert.ok(!existsSync(s.at('verdicts', `${second}.json`)));
+  assert.equal(s.inbox('lead').filter((m) => m.type === 'note').length, 1);
+  assert.equal(s.mail(['status']).agents.github.beat.state, 'waiting');
+  aDayLater(s);
+  await s.review();
+  assert.ok(existsSync(s.at('verdicts', `${second}.json`)));
+});
+
+test('a review that the money for the day cuts off is no verdict, and waits for enough of it', async (t) => {
+  const s = await setup(t);
+  reviewSettings(s, { maxDayUsd: 3 });
+  mkdirSync(s.at('revwork'));
+  writeFileSync(reviewLedger(s), JSON.stringify({ costs: [{ at: Date.now() - 60_000, usd: 2.6 }] }));
+  s.handOver({ 'app.txt': 'two\n' });
+  writeFileSync(s.at('claude.mjs'), `#!/usr/bin/env node
+console.log(JSON.stringify({ is_error: true, subtype: 'error_max_budget_usd', total_cost_usd: 0.4 }));
+`);
+  chmodSync(s.at('claude.mjs'), 0o755);
+  await s.review();
+  assert.ok(!existsSync(s.at('verdicts', `${s.id}.json`)));
+  // A little is free again, but not the USD 2 that one review may cost.
+  const data = JSON.parse(readFileSync(reviewLedger(s), 'utf8'));
+  data.costs.find((cost) => cost.usd === 0.4).at -= 24 * 60 * 60_000;
+  writeFileSync(reviewLedger(s), JSON.stringify(data));
+  s.claude(yes);
+  const res = await s.review();
+  assert.match(res.stderr, /waiting: /);
+  assert.ok(!existsSync(s.at('review-call.json')));
+  aDayLater(s);
+  await s.review();
+  assert.equal(JSON.parse(readFileSync(s.at('verdicts', `${s.id}.json`), 'utf8')).approve, true);
+});
+
+test('the reviewer does not start with a limit for the day that is no number above 0', async (t) => {
+  const s = await setup(t);
+  reviewSettings(s, { maxDayUsd: 'ten' });
+  const res = await s.review();
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /maxDayUsd must be a number above 0/);
+});
