@@ -554,6 +554,64 @@ test('escalatePattern starts on escalateModel on the first attempt', (t) => {
   assert.equal(calls[0].args[calls[0].args.indexOf('--effort') + 1], 'high');
 });
 
+const ROUTING = { model: 'sonnet', effort: 'medium', escalateModel: 'opus', escalateEffort: 'high', escalatePattern: '\\[protected\\]' };
+const routes = (s) => s.calls().map(({ args }) => [args[args.indexOf('--model') + 1], args[args.indexOf('--effort') + 1]].join(' '));
+const post = (s, from, type, subject, body, re) =>
+  s.mail(['send', '--as', from, '--to', 'relay', '--type', type, '--subject', subject, ...(re ? ['--re', re] : [])], body).id;
+const REFUSED = 'The review refused the change. Nothing is public yet. Fix it on the same branch.';
+
+test('the fix of a protected task starts on escalateModel', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'one\n' }, out: done('Tighten the origin') }, { write: { 'new.txt': 'two\n' }, out: done('Tighten the origin') }], ROUTING);
+  const first = post(s, 'lead', 'task', '[protected] Auth change', 'Tighten the origin.');
+  assert.equal(s.run().status, 0);
+  post(s, 'github', 'task', 'Fix: Tighten the origin', REFUSED, first);
+  assert.equal(s.run().status, 0);
+  assert.deepEqual(routes(s), ['opus high', 'opus high']);
+});
+
+test('a normal task starts on model, its fix and its update to main on escalateModel', (t) => {
+  const s = setup(t, ['one', 'two', 'three'].map((text) => ({ write: { 'new.txt': text }, out: done() })), ROUTING);
+  const first = post(s, 'lead', 'task', 'Add new.txt', 'Please add it.');
+  assert.equal(s.run().status, 0);
+  const fix = post(s, 'github', 'task', 'Fix: Add the file', REFUSED, first);
+  assert.equal(s.run().status, 0);
+  post(s, 'github', 'task', 'Fix: Add the file', 'main moved on since the review.', fix);
+  assert.equal(s.run().status, 0);
+  assert.deepEqual(routes(s), ['sonnet medium', 'opus high', 'opus high']);
+});
+
+test('escalatePattern also counts in an earlier task of the thread', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'one\n' }, out: done() }, { out: done('It is') }, { out: done('It is') }], ROUTING);
+  const first = post(s, 'lead', 'task', '[protected] Auth change', 'Tighten the origin.');
+  assert.equal(s.run().status, 0);
+  // A question is no fix, so only the pattern can decide here.
+  post(s, 'app', 'question', 'Is it done?', 'Please look.', first);
+  assert.equal(s.run().status, 0);
+  post(s, 'lead', 'question', 'Is it done?', 'Please look.');
+  assert.equal(s.run().status, 0);
+  assert.deepEqual(routes(s), ['opus high', 'opus high', 'sonnet medium']);
+});
+
+test('without escalateModel a fix and a match stay on model', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'one\n' }, out: done() }, { write: { 'new.txt': 'two\n' }, out: done() }], { ...ROUTING, escalateModel: '' });
+  const first = post(s, 'lead', 'task', '[protected] Auth change', 'Tighten the origin.');
+  assert.equal(s.run().status, 0);
+  post(s, 'github', 'task', 'Fix: Tighten the origin', REFUSED, first);
+  assert.equal(s.run().status, 0);
+  assert.deepEqual(routes(s), ['sonnet medium', 'sonnet medium']);
+});
+
+test('a match in a message that is only information does not choose the model', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'one\n' }, out: done() }, { out: done('It is') }], ROUTING);
+  const note = post(s, 'app', 'note', '[protected] Look at this', 'This is [protected].');
+  post(s, 'lead', 'task', 'Add new.txt', 'Please add it.', note);
+  assert.equal(s.run().status, 0);
+  post(s, 'app', 'question', 'Is [protected] on?', 'Please look.');
+  assert.equal(s.run().status, 0);
+  assert.match(s.calls()[0].prompt, /This is \[protected\]/, 'the note is part of the thread');
+  assert.deepEqual(routes(s), ['sonnet medium', 'sonnet medium']);
+});
+
 test('a secret in a file or title is never committed to the task branch', (t) => {
   const s = setup(t, [{ write: { 'new.txt': 'ok\n', 'leak.txt': `ghp_${'a'.repeat(36)}\n` }, out: done('Add config') }]);
   const { id } = s.send();

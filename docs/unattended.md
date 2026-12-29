@@ -38,7 +38,10 @@ lead ──task──▶ mailbox ──▶ loop-run ──bundle──▶ loop-r
 - The costs are the estimates Claude Code reports, not your bill.
 - A usage limit or an outage isn't an attempt. The runner waits and tries again.
 - `forbidden` holds patterns that must not become public, such as ticket numbers. Keep this file out of the public repository.
-- Optional model routing: set `effort` (`low`, `medium`, `high`), `escalateModel` (for example `"opus"`), `escalateEffort`, and `escalatePattern` (regex matched against task subject and body). Normal tasks start on `model` (default `"sonnet"`) and automatically escalate to `escalateModel` on retry or when the task matches `escalatePattern`.
+- Optional model routing: set `effort` (`low`, `medium`, `high`), `escalateModel` (for example `"opus"`), `escalateEffort`, and `escalatePattern` (a regex that ignores case). A new task starts on `model` (default `"sonnet"`) with `effort`. When `escalateModel` is set, it is used with `escalateEffort`:
+  - from the second attempt on, for example after a failed check.
+  - from the first attempt on for a task that follows another task in the same thread, such as a fix after a review or an update to `main`.
+  - from the first attempt on when `escalatePattern` matches the subject or body of the current message or of any earlier task in the thread. Only messages that may give instructions count. Results, and anything from an agent that may not hand out tasks, never choose the model.
 
 ## loop-review
 

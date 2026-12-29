@@ -84,10 +84,15 @@ function dropWorktree(config, tree) {
   git(config.repo, ['worktree', 'prune']);
 }
 
-function chooseModel(config, msg, attempt) {
+// "history" is the thread up to and including this message. Only what may give instructions counts here.
+function chooseModel(config, msg, history, attempt) {
   if (!config.escalateModel) return { model: config.model, effort: config.effort };
-  const matches = config.escalatePattern && new RegExp(config.escalatePattern, 'i').test(`${msg.subject}\n${msg.body}`);
-  if (attempt > 1 || matches) return { model: config.escalateModel, effort: config.escalateEffort || config.effort };
+  const heard = history.filter((m) => m.trust === 'instruction' && (m.type === 'task' || m.id === msg.id));
+  // A task after another one in the same thread is a fix or an update to the base branch.
+  const continues = msg.type === 'task' && heard.some((m) => m.id !== msg.id);
+  const pattern = config.escalatePattern && new RegExp(config.escalatePattern, 'i');
+  const matches = pattern && heard.some((m) => pattern.test(`${m.subject}\n${m.body}`));
+  if (attempt > 1 || continues || matches) return { model: config.escalateModel, effort: config.escalateEffort || config.effort };
   return { model: config.model, effort: config.effort };
 }
 
@@ -235,7 +240,7 @@ async function handle(config, msg) {
       else {
         const history = mail(config, ['thread', msg.id]).filter((m) => m.id <= msg.id);
         const prompt = buildPrompt(config, msg, history, tree, state.lastFailure);
-        const { model, effort } = chooseModel(config, msg, claim.attempts);
+        const { model, effort } = chooseModel(config, msg, history, claim.attempts);
         result = await askClaude(config, {
           cwd: tree.path,
           prompt,
