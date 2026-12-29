@@ -6,12 +6,14 @@ import { cleanEnv, run, tail } from './proc.mjs';
 //   failed       it ran, but without a usable answer
 //   over-budget  the money limit ended it
 //   unavailable  usage limit, outage or sign-in: says nothing about the task, so try again later
-export async function askClaude(config, { cwd, prompt, budget, schema, minutes, args: extra }) {
+export async function askClaude(config, { cwd, prompt, budget, schema, minutes, model, effort, args: extra }) {
+  const chosenEffort = effort ?? config.effort;
   const args = [
     '-p',
     '--output-format', 'json',
     '--json-schema', JSON.stringify(schema),
-    '--model', config.model,
+    '--model', model ?? config.model,
+    ...(chosenEffort ? ['--effort', chosenEffort] : []),
     '--max-budget-usd', budget.toFixed(2),
     '--permission-prompts', 'none',
     '--strict-mcp-config',

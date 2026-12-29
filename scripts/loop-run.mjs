@@ -20,6 +20,10 @@ const DEFAULTS = {
   forbidden: [],
   claude: 'claude',
   model: 'sonnet',
+  effort: '',
+  escalateModel: '',
+  escalateEffort: '',
+  escalatePattern: '',
   maxTaskUsd: 5,
   maxAttempts: 3,
   taskMinutes: 120,
@@ -71,9 +75,31 @@ function dropWorktree(config, tree) {
   git(config.repo, ['worktree', 'prune']);
 }
 
+function chooseModel(config, msg, attempt) {
+  if (!config.escalateModel) return { model: config.model, effort: config.effort };
+  const matches = config.escalatePattern && new RegExp(config.escalatePattern, 'i').test(`${msg.subject}\n${msg.body}`);
+  if (attempt > 1 || matches) return { model: config.escalateModel, effort: config.escalateEffort || config.effort };
+  return { model: config.model, effort: config.effort };
+}
+
+function stagedHasSecret(config, tree, extra = '') {
+  const staged = mustGit(tree.path, [...DIFF, '--cached', '--unified=0', '--merge-base', baseRef(config)]);
+  return hasSecret(`${staged}\n${extra}`);
+}
+
 function commitAll(tree, title) {
   mustGit(tree.path, ['add', '--all']);
   if (git(tree.path, ['diff', '--cached', '--quiet']).ok) return;
+  mustGit(tree.path, ['commit', '--quiet', '--no-verify', '-m', title]);
+}
+
+function commitSafe(config, tree, title) {
+  mustGit(tree.path, ['add', '--update']);
+  if (git(tree.path, ['diff', '--cached', '--quiet']).ok) return;
+  if (stagedHasSecret(config, tree, title)) {
+    git(tree.path, ['reset', '--quiet']);
+    return;
+  }
   mustGit(tree.path, ['commit', '--quiet', '--no-verify', '-m', title]);
 }
 
@@ -118,7 +144,9 @@ async function runChecks(config, tree, result) {
 function handOver(config, msg, tree, result) {
   const range = `${baseRef(config)}..refs/heads/${tree.branch}`;
   if (mustGit(tree.path, ['rev-list', '--count', range]) === '0') return '';
-  if (hasSecret(mustGit(tree.path, [...DIFF, '--unified=0', '--merge-base', baseRef(config), 'HEAD']))) return 'the change contains something that looks like a secret';
+  if (hasSecret(`${mustGit(tree.path, [...DIFF, '--unified=0', '--merge-base', baseRef(config), 'HEAD'])}\n${result.title}\n${result.summary}`)) {
+    return 'the change contains something that looks like a secret';
+  }
   mkdirSync(config.outbox, { recursive: true });
   const bundle = join(config.outbox, `${msg.id}.bundle`);
   mustGit(tree.path, ['bundle', 'create', '--quiet', `${bundle}.tmp`, range]);
@@ -151,7 +179,7 @@ async function handle(config, msg) {
 
   const end = (outcome, subject, body) => {
     if (tree) {
-      if (outcome === 'parked' && !readOnly) commitAll(tree, 'Unfinished work');
+      if (outcome === 'parked' && !readOnly) commitSafe(config, tree, 'Unfinished work');
       dropWorktree(config, tree);
     }
     report(config, msg, readOnly ? 'answer' : 'result', subject, body);
@@ -174,12 +202,15 @@ async function handle(config, msg) {
       else {
         const history = mail(config, ['thread', msg.id]).filter((m) => m.id <= msg.id);
         const prompt = buildPrompt(config, msg, history, tree, state.lastFailure);
+        const { model, effort } = chooseModel(config, msg, claim.attempts);
         result = await askClaude(config, {
           cwd: tree.path,
           prompt,
           budget,
           schema: RESULT_SCHEMA,
           minutes: config.taskMinutes,
+          model,
+          effort,
           args: readOnly ? ['--permission-mode', 'dontAsk', '--tools', 'Read,Grep,Glob'] : ['--permission-mode', 'auto'],
         });
         if (result.kind === 'answer') result = { ...result, ...result.answer, kind: result.answer.state, title: oneLine(result.answer.title) };
@@ -199,6 +230,11 @@ async function handle(config, msg) {
       if (readOnly) return end('done', result.title, result.summary);
       state.lastFailure = await runChecks(config, tree, result);
       if (!state.lastFailure) {
+        mustGit(tree.path, ['add', '--all']);
+        if (stagedHasSecret(config, tree, `${result.title}\n${result.summary}`)) {
+          git(tree.path, ['reset', '--quiet']);
+          return end('parked', 'Parked: the change contains something that looks like a secret', result.title);
+        }
         commitAll(tree, result.title);
         const refused = handOver(config, msg, tree, result);
         if (refused) return end('parked', `Parked: ${refused}`, result.title);
