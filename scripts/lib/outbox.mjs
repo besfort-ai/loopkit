@@ -4,7 +4,7 @@ import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, rea
 import { createHash } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
 import { ID, hasSecret } from './files.mjs';
-import { DIFF, baseRef, findForbidden, git, mustGit, oneLine } from './proc.mjs';
+import { DIFF, baseRef, findForbidden, git, mustGit, mustNetworkGit, oneLine } from './proc.mjs';
 
 const MAX_NOTE = 64 * 1024;
 const MAX_BUNDLE = 50 * 1024 * 1024;
@@ -60,11 +60,11 @@ function readBundle(data, branch) {
   return /^# v[23] git bundle$/.test(first) && tip ? { sha: tip[1], pack: data.subarray(end + 2) } : null;
 }
 
-export const fetchBase = (config) => mustGit(config.repo, ['fetch', '--quiet', '--no-tags', 'origin', `+refs/heads/${config.base}:${baseRef(config)}`]);
+export const fetchBase = (config) => mustNetworkGit(config, config.repo,['fetch', '--quiet', '--no-tags', 'origin', `+refs/heads/${config.base}:${baseRef(config)}`]);
 
 // Brings the commits into the program's own clone and returns the newest one, or nothing for a broken bundle.
-export function unpack(config, note, bundle) {
-  fetchBase(config);
+export async function unpack(config, note, bundle) {
+  await fetchBase(config);
   const work = readBundle(readFileSync(bundle), note.branch);
   if (!work) return '';
   // Strict, because broken objects can look different to each reader.

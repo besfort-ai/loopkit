@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { hangingGit } from './hanging-git.mjs';
 
 const scripts = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts');
 const id = ['-c', 'user.name=test', '-c', 'user.email=test@example.com'];
@@ -74,8 +75,8 @@ function setup(t, plan, extra = {}) {
   const env = { PATH: process.env.PATH, HOME: dir, SOME_PRIVATE_THING: 'x' };
   const run = (path = env.PATH) => spawnSync(process.execPath, command, { encoding: 'utf8', env: { ...env, PATH: path } });
   // The same without waiting for the end.
-  const start = (flags = []) => {
-    const child = spawn(process.execPath, [...flags, ...command], { env, stdio: ['ignore', 'ignore', 'pipe'] });
+  const start = (flags = [], path = env.PATH) => {
+    const child = spawn(process.execPath, [...flags, ...command], { env: { ...env, PATH: path }, stdio: ['ignore', 'ignore', 'pipe'] });
     started.push(child.pid);
     let stderr = '';
     child.stderr.on('data', (chunk) => (stderr += chunk));
@@ -243,6 +244,34 @@ test('a failed fetch of main still starts nothing', (t) => {
   assert.equal(res.status, 1);
   assert.match(res.stderr, /git fetch/);
   assert.equal(s.calls().length, 0);
+});
+
+test('a fetch that never answers is ended, and waiting for it is not an attempt', async (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: done() }], { networkMinutes: 0.01, maxAttempts: 1 });
+  const git = hangingGit(t, s.dir, 'fetch');
+  s.send();
+  const runner = s.start([], git.path);
+  await s.until(() => s.relay().beat?.state === 'waiting');
+  assert.match(s.relay().beat.note, /^git fetch gave no answer within 0\.01 minutes/);
+  assert.equal(s.calls().length, 0);
+  git.answer();
+  const { code, stderr } = await runner.ended;
+  assert.equal(code, 0, stderr);
+  assert.equal(s.relay().done, 1);
+  assert.equal(s.relay().parked, 0);
+  assert.ok(git.helpers().length, 'git had a helper');
+  assert.deepEqual(git.left(), []);
+});
+
+test('a fetch of the other branches that never answers does not stop the task', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: done() }], { networkMinutes: 0.01 });
+  const git = hangingGit(t, s.dir, 'fetch', '--prune');
+  s.send();
+  const res = s.run(git.path);
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.relay().done, 1);
+  assert.match(res.stderr, /could not fetch the other branches: git fetch gave no answer within/);
+  assert.deepEqual(git.left(), []);
 });
 
 test('a secret in the change stops the hand-over', (t) => {

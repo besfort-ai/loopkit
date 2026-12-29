@@ -26,6 +26,7 @@ const DEFAULTS = {
   rules: [],
   maxReviewUsd: 2,
   reviewMinutes: 30,
+  networkMinutes: 10,
   maxDiffLines: 1500,
   maxDiffKb: 300,
   pollSeconds: 60,
@@ -88,7 +89,7 @@ function chooseReviewModel(config, sha, start, lines) {
 }
 
 async function review(config, note, bundle) {
-  const sha = unpack(config, note, bundle);
+  const sha = await unpack(config, note, bundle);
   const main = mustGit(config.repo, ['rev-parse', '--verify', baseRef(config)]);
   const problem = inspect(config, note, sha);
   if (problem) return { approve: false, text: `The change can't be published because ${problem}.` };
