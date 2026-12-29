@@ -861,7 +861,8 @@ function park(s, task = s.send().id) {
   assert.equal(report.outcome, 'parked');
   assert.ok(!existsSync(join(s.dir, 'outbox')), 'nothing is handed over');
   assert.equal(s.git(join(s.dir, 'origin'), 'branch', '--format=%(refname:short)'), 'main', 'nothing is pushed');
-  assert.deepEqual(readdirSync(join(s.dir, 'work')), []);
+  // Only the output of a failed check stays, for whoever reads the report.
+  assert.deepEqual(readdirSync(join(s.dir, 'work')).filter((file) => file !== `${task}.check.log`), []);
   return { task, ...report };
 }
 
@@ -1245,4 +1246,57 @@ test('reportTo hears of the limit as soon as a task reaches it', (t) => {
   s.run();
   assert.equal(s.relay().done, 1);
   assert.deepEqual(s.reports().map((m) => m.type), ['note', 'result']);
+});
+
+// A check that prints what the builder wrote into out.txt and err.txt, and fails.
+const printing = ['cat out.txt; cat err.txt >&2; exit 1'];
+const failing = (out, err = '') => ({ write: { 'out.txt': out, 'err.txt': err }, out: done() });
+const logOf = (s, thread) => join(s.dir, 'work', `${thread}.check.log`);
+
+test('an error on stderr far above the end reaches the builder and the report, without colours, and the full output is in a file', (t) => {
+  const err = `\x1b[31merror:\x1b[0m the real cause\n${'more\n'.repeat(3000)}`;
+  const s = setup(t, [failing('', err), failing('', err)], { checks: printing, maxAttempts: 2 });
+  const { id: task } = s.send();
+  s.run();
+  assert.match(s.calls()[1].prompt, /error: the real cause/);
+  const [report] = s.reports();
+  assert.match(report.body, /error: the real cause/);
+  assert.ok(report.body.includes(logOf(s, task)), report.body);
+  assert.equal(readFileSync(logOf(s, task), 'utf8'), `error: the real cause\n${'more\n'.repeat(3000)}`);
+});
+
+test('the next failed check replaces the file, and it goes when the task is finished', (t) => {
+  const check = ['cat out.txt; grep -q good out.txt'];
+  const s = setup(t, [failing('first\n'), failing('second\n'), failing('third\n'), failing('good\n')], { checks: check, maxAttempts: 2 });
+  const { id: task } = s.send();
+  s.run();
+  assert.equal(readFileSync(logOf(s, task), 'utf8'), 'second\n');
+  s.send('task', 'lead', ['--re', task]);
+  s.run();
+  assert.equal(s.relay().done, 1);
+  assert.ok(!existsSync(logOf(s, task)));
+});
+
+test('output that looks like it holds a secret is not written to a file or shown, and the report says so', (t) => {
+  const key = `ghp_${'a1'.repeat(15)}`;
+  // The check puts the key together, so that the change itself holds none.
+  const checks = ["cat out.txt | tr -d '|'; exit 1"];
+  const s = setup(t, [failing('plain failure\n'), failing(`token ${key.replace('_', '_|')}\n`)], { checks, maxAttempts: 2 });
+  const { id: task } = s.send();
+  s.run();
+  assert.ok(!existsSync(logOf(s, task)), 'the file of the attempt before is gone too');
+  const [report] = s.reports();
+  assert.match(report.body, /looks like it holds a secret/);
+  assert.match(report.body, /no file/);
+  assert.ok(!report.body.includes(key));
+  assert.match(report.body, /cat out\.txt.*exit 1/);
+  assert.doesNotMatch(s.calls()[1].prompt, /ghp_/);
+});
+
+test('stdout and stderr of a check stay in the order they were written', (t) => {
+  const check = ['echo one; sleep 0.2; echo two >&2; sleep 0.2; echo three; exit 1'];
+  const s = setup(t, [{ out: done() }], { checks: check, maxAttempts: 1 });
+  s.send();
+  s.run();
+  assert.match(s.reports()[0].body, /one\ntwo\nthree/);
 });

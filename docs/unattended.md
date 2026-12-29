@@ -63,6 +63,8 @@ A note from an older version has only a `summary`. It is not published: `loop-pu
 - A task ends as done or as parked. It is parked after `maxAttempts`, at `maxTaskUsd`, or when the agent needs something only you have. Its work is kept, see [below](#unfinished-work).
 - Before a task starts, all branches are fetched, and those deleted at the origin go. So a task can begin from `origin/<branch>` without network or sign-in. Its worktree still begins at the newest `main`. If only the other branches can't be fetched, the log says so once and the task goes on.
 - The costs are the estimates Claude Code reports, not your bill.
+- When a check fails, the builder and the report get at most 8,000 characters: the first lines that look like an error (from Go, Node's test runner, compilers such as TypeScript's, or Python) with some lines around them, and the end of the output. Without such a line it is the beginning and the end. What is left out is marked, colour codes are removed, and `No space left on device` is named in the first line.
+- The full output of the last failed check is in `work/<thread id>.check.log`, and the report of a parked task names it. The next run of the checks for this task replaces or removes it, and it goes when the task is finished. Output that looks like it holds a secret is not written there, shown to the builder or put into the report, which says so.
 - A usage limit or an outage isn't an attempt. The runner waits and tries again.
 - A fetch or push that never answers is ended, see [below](#commands-that-use-the-network).
 - `forbidden` holds patterns that must not become public, such as ticket numbers. Keep this file out of the public repository.
