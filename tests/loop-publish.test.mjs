@@ -15,7 +15,7 @@ const requires = (...names) => ({ type: 'required_status_checks', parameters: { 
 
 // Just enough of GitHub: pull requests, workflow runs, rules, merging. "origin" is a bare repo on disk.
 async function fakeGitHub(t, origin) {
-  const hub = { pulls: [], runs: [], merges: [], reviews: [], rules: [requires('tests')], protection: { enabled: false }, checks: [], statuses: [] };
+  const hub = { pulls: [], runs: [], merges: [], reviews: [], comments: [], rules: [requires('tests')], protection: { enabled: false }, checks: [], statuses: [] };
   const head = (ref) => execFileSync('git', ['rev-parse', `refs/heads/${ref}`], { cwd: origin, encoding: 'utf8' }).trim();
   const server = createServer(async (req, res) => {
     let raw = '';
@@ -41,6 +41,10 @@ async function fakeGitHub(t, origin) {
     if (path === '/repos/o/r/pulls') {
       const want = query.get('head').split(':')[1];
       return send(hub.pulls.filter((p) => p.state === 'open' && p.head.ref === want).map(fresh));
+    }
+    if (/\/issues\/\d+\/comments$/.test(path) && req.method === 'POST') {
+      hub.comments.push({ number: Number(path.match(/\/issues\/(\d+)/)[1]), body: body.body });
+      return send({ id: hub.comments.length }, 201);
     }
     const pr = hub.pulls[Number(path.match(/\/pulls\/(\d+)/)?.[1]) - 1];
     if (path.endsWith('/merge')) {
@@ -1084,4 +1088,253 @@ test('all-skipped workflows notify reportTo once', async (t) => {
   const notices = s.inbox('lead').filter((m) => /^Not merged: /.test(m.subject));
   assert.equal(notices.length, 1);
   assert.match(notices[0].body, /every workflow run was skipped or neutral/);
+});
+
+const ASK = { askPaths: ['servers', '*.tf'] };
+const setPublish = (s, change) => writeFileSync(s.at('publish.json'), JSON.stringify({ ...JSON.parse(readFileSync(s.at('publish.json'), 'utf8')), ...change }));
+const inBuild = (s, ...folders) => folders.forEach((folder) => mkdirSync(s.at('build', folder), { recursive: true }));
+
+// A pull request that only a person may merge, with green tests.
+async function forPerson(t, files = { 'app.txt': 'two\n', 'servers/web.txt': 'big\n' }, extra = ASK) {
+  const s = await setup(t, extra);
+  inBuild(s, 'servers');
+  const res = await s.good(files);
+  assert.equal(res.status, 0, res.stderr);
+  s.hub.finish(s.branch, 'success');
+  assert.equal((await s.publish()).status, 0);
+  return s;
+}
+
+// Somebody else puts a commit on top of the branch of the pull request.
+function personCommits(s, file, text, { merge = false } = {}) {
+  s.git('.', 'clone', '-q', '-b', s.branch, 'origin', 'person');
+  if (merge) s.git('person', 'merge', '-q', '-X', 'ours', '--no-edit', 'origin/main');
+  writeFileSync(s.at('person', file), text);
+  s.git('person', 'add', '-A');
+  s.git('person', 'commit', '-qm', 'By hand');
+  s.git('person', 'push', '-q', 'origin', s.branch);
+  return s.hub.head(s.branch);
+}
+
+test('a change with one file for a person among others is opened, reviewed and never merged', async (t) => {
+  const s = await setup(t, ASK);
+  writeFileSync(s.at('rev.token'), 'revtok\n');
+  setPublish(s, { reviewerTokenFile: s.at('rev.token') });
+  inBuild(s, 'servers');
+  await s.good({ 'app.txt': 'two\n', 'servers/web.txt': 'big\n' });
+  s.hub.finish(s.branch, 'success');
+  for (let i = 0; i < 3; i++) assert.equal((await s.publish()).status, 0);
+  assert.equal(s.hub.pulls.length, 1);
+  assert.equal(s.hub.reviews.length, 1);
+  assert.equal(s.hub.merges.length, 0);
+  const [first, second] = s.hub.pulls[0].body.split('\n\n');
+  assert.equal(first, 'Only a person may merge this pull request, after a look at `servers/web.txt`.');
+  assert.equal(second, 'It does the thing.');
+  assert.deepEqual(s.inbox('lead').map((m) => m.subject), ['Needs a person: Change the app']);
+  assert.match(s.inbox('lead')[0].body, /http:\/\/x\/1/);
+  assert.equal(s.fixes().length, 0);
+  assert.equal(s.hub.comments.length, 0);
+  assert.match(note(s), /pull request 1 waits for a person/);
+});
+
+test('a change without a file for a person is merged as usual', async (t) => {
+  const s = await forPerson(t, { 'app.txt': 'two\n', 'servers.txt': 'x\n' });
+  assert.equal(s.hub.merges.length, 1);
+  assert.doesNotMatch(s.hub.pulls[0].body, /Only a person/);
+});
+
+for (const [name, askPaths, file, hit] of [
+  ['a pattern in every folder', ['*.tf'], 'infra/deep/main.tf', true],
+  ['another spelling', ['*.TF'], 'infra/deep/Main.tf', true],
+  ['a folder with a slash in front', ['/infra/'], 'infra/deep/main.tf', true],
+  ['a folder with a dot in front', ['./infra'], 'infra/deep/main.tf', true],
+  ['everything below a folder', ['infra/**'], 'infra/deep/main.tf', true],
+  ['any depth, also none', ['infra/**/deep/*.tf'], 'infra/deep/main.tf', true],
+  ['one star, which stays in its folder', ['infra/*.tf'], 'infra/deep/main.tf', false],
+  ['a dot, which is only a dot', ['main.tf'], 'infra/deep/mainxtf', false],
+]) {
+  test(`askPaths: ${name}`, async (t) => {
+    const s = await setup(t, { askPaths });
+    inBuild(s, 'infra/deep');
+    await s.good({ [file]: 'x\n' });
+    s.hub.finish(s.branch, 'success');
+    await s.publish();
+    assert.equal(s.hub.merges.length, hit ? 0 : 1);
+    assert.equal(s.inbox('lead').filter((m) => /^Needs a person/.test(m.subject)).length, hit ? 1 : 0);
+  });
+}
+
+for (const [name, from, to] of [['out of', 'servers/web.txt', 'web.txt'], ['into', 'web.txt', 'servers/web.txt']]) {
+  test(`a file renamed ${name} a folder for a person needs one`, async (t) => {
+    const s = await setup(t, ASK);
+    inBuild(s, 'servers');
+    pushMain(s, from, TEST);
+    s.git('build', 'fetch', '-q', 'origin');
+    inBuild(s, 'servers');
+    await s.good({ [from]: null, [to]: TEST });
+    s.hub.finish(s.branch, 'success');
+    await s.publish();
+    assert.equal(s.hub.merges.length, 0);
+    assert.match(s.hub.pulls[0].body, /^Only a person may merge this pull request, after a look at `servers\/web\.txt`\.\n/);
+  });
+}
+
+test('a file in both lists is refused', async (t) => {
+  const s = await setup(t, { askPaths: ['.github'], askAlways: true });
+  s.handOver({ '.github/ci.yml': 'on: never\n' });
+  await s.publish();
+  assert.equal(s.hub.pulls.length, 0);
+  assert.equal(s.git('origin', 'branch', '--list', 'task/*'), '');
+  assert.match(s.inbox('lead')[0].body, /protected files \(\.github\/ci\.yml\)/);
+});
+
+test('a file name can not write its own text into the pull request', async (t) => {
+  const s = await forPerson(t, { 'servers/a` @team \n\n# b': 'x\n' });
+  assert.match(s.hub.pulls[0].body, /^Only a person may merge this pull request, after a look at `servers\/a\? @team \?\?# b`\.\n\nIt does/);
+});
+
+test('askAlways leaves every change to a person', async (t) => {
+  const s = await forPerson(t, { 'app.txt': 'two\n' }, { askAlways: true });
+  assert.equal(s.hub.merges.length, 0);
+  assert.match(s.hub.pulls[0].body, /^Only a person may merge this pull request, after a look at all of its files\.\n/);
+  assert.equal(s.inbox('lead').length, 1);
+});
+
+for (const merged of [true, false]) {
+  test(`a pull request that a person ${merged ? 'merged' : 'closed'} ends the task`, async (t) => {
+    const s = await forPerson(t);
+    Object.assign(s.hub.pulls[0], { state: 'closed', merged });
+    await s.publish();
+    await s.publish();
+    assert.deepEqual(s.inbox('lead').map((m) => m.subject), ['Needs a person: Change the app', `${merged ? 'Merged' : 'Closed without merging'}: Change the app`]);
+    assert.deepEqual(readdirSync(s.at('state')).filter((f) => f.endsWith('.json')), []);
+    assert.deepEqual(readdirSync(s.at('state', 'closed')), [`${s.id}-1.json`]);
+    assert.equal(s.hub.merges.length, 0);
+    assert.equal(s.fixes().length, 0);
+  });
+}
+
+test('a commit that a person adds stays, and nobody is asked again', async (t) => {
+  const s = await forPerson(t);
+  const head = personCommits(s, 'servers/web.txt', 'bigger\n');
+  s.hub.finish(s.branch, 'failure');
+  await s.publish();
+  await s.publish();
+  assert.equal(s.hub.head(s.branch), head);
+  assert.equal(s.inbox('lead').length, 1);
+  assert.equal(s.fixes().length, 0, 'the work of a person does not go to the builder');
+  assert.equal(s.hub.merges.length, 0);
+  Object.assign(s.hub.pulls[0], { state: 'closed', merged: true });
+  await s.publish();
+  assert.match(s.inbox('lead').at(-1).subject, /^Merged: /);
+});
+
+test('a newer version is not pushed over the commit of a person', async (t) => {
+  const s = await forPerson(t);
+  s.hub.finish(s.branch, 'failure');
+  await s.publish();
+  const [fix] = s.fixes();
+  const head = personCommits(s, 'servers/web.txt', 'bigger\n');
+  const before = { ...s.hub.pulls[0] };
+  const res = await s.good({ 'app.txt': 'three\n' }, { note: fix.id, title: 'Another title' });
+  assert.equal(res.status, 0, res.stderr);
+  await s.publish();
+  assert.equal(s.hub.head(s.branch), head);
+  assert.deepEqual(s.hub.pulls, [before], 'the text still fits what is public');
+  assert.deepEqual(s.inbox('lead').map((m) => m.subject), ['Needs a person: Change the app', 'Not pushed: Another title']);
+});
+
+test('a red check goes back to the builder, and the fix does not ask again', async (t) => {
+  const s = await forPerson(t);
+  s.hub.finish(s.branch, 'failure');
+  await s.publish();
+  await s.publish();
+  assert.equal(s.fixes().length, 1);
+  await s.good({ 'servers/web.txt': null }, { note: s.fixes()[0].id });
+  s.hub.finish(s.branch, 'success');
+  await s.publish();
+  assert.equal(s.hub.pulls.length, 1);
+  assert.equal(s.hub.merges.length, 0, 'what was left to a person stays with a person');
+  assert.match(s.hub.pulls[0].body, /^Only a person may merge this pull request, after a look at all of its files\./);
+  assert.equal(s.inbox('lead').length, 1);
+});
+
+for (const conclusion of ['cancelled', 'skipped']) {
+  test(`a ${conclusion} workflow doesn't ask the person a second time`, async (t) => {
+    const s = await forPerson(t);
+    s.hub.finish(s.branch, conclusion);
+    await s.publish();
+    await s.publish();
+    assert.equal(s.inbox('lead').length, 1);
+    assert.equal(s.hub.merges.length, 0);
+  });
+}
+
+test('the pull request says once that main changed one of its files', async (t) => {
+  const s = await forPerson(t);
+  const head = s.hub.head(s.branch);
+  pushMain(s, 'other.txt', 'x\n');
+  await s.publish();
+  assert.equal(s.hub.comments.length, 0, 'another file does not matter');
+  pushMain(s, 'app.txt', 'from main\n', 'HEAD');
+  s.hub.pulls[0].mergeable_state = 'dirty';
+  await s.publish();
+  await s.publish();
+  assert.deepEqual(s.hub.comments.map((c) => c.number), [1]);
+  assert.match(s.hub.comments[0].body, /`main` has newer changes to files of this pull request: `app\.txt`\./);
+  assert.equal(s.hub.head(s.branch), head);
+  assert.equal(s.fixes().length, 0, 'the builder stays free');
+  assert.equal(s.inbox('lead').length, 1);
+  assert.equal(s.hub.merges.length, 0);
+});
+
+test('a conflict without a common file is said in the pull request too', async (t) => {
+  const s = await forPerson(t);
+  s.hub.pulls[0].mergeable_state = 'dirty';
+  await s.publish();
+  await s.publish();
+  assert.equal(s.hub.comments.length, 1);
+  assert.match(s.hub.comments[0].body, /conflicts with `main`/);
+  assert.equal(s.fixes().length, 0);
+});
+
+test('what a person already merged from main is not reported, and what comes later is', async (t) => {
+  const s = await forPerson(t);
+  pushMain(s, 'app.txt', 'from main\n');
+  const head = personCommits(s, 'servers/web.txt', 'bigger\n', { merge: true });
+  await s.publish();
+  assert.equal(s.hub.comments.length, 0);
+  pushMain(s, 'app.txt', 'from main again\n', 'HEAD');
+  await s.publish();
+  await s.publish();
+  assert.equal(s.hub.comments.length, 1);
+  assert.match(s.hub.comments[0].body, /`app\.txt`/);
+  assert.equal(s.hub.head(s.branch), head);
+});
+
+test('a new setting also holds for a pull request that is already open', async (t) => {
+  const s = await setup(t);
+  inBuild(s, 'servers');
+  await s.good({ 'servers/web.txt': 'big\n' });
+  s.hub.pulls[0].body = 'Edited by hand.';
+  s.hub.finish(s.branch, 'success');
+  setPublish(s, ASK);
+  await s.publish();
+  setPublish(s, { askPaths: [] });
+  await s.publish();
+  assert.equal(s.hub.merges.length, 0);
+  assert.equal(s.hub.pulls[0].body, 'Only a person may merge this pull request, after a look at `servers/web.txt`.\n\nEdited by hand.');
+  assert.equal(s.inbox('lead').length, 1);
+});
+
+test('askPaths and askAlways that can not be meant are refused at the start', async (t) => {
+  for (const [extra, reason] of [
+    ...['servers', [1], [''], ['/'], null].map((askPaths) => [{ askPaths }, /askPaths in .* has to be a list of names/]),
+    ...['false', 1, null].map((askAlways) => [{ askAlways }, /askAlways in .* has to be true or false/]),
+  ]) {
+    const s = await setup(t, extra);
+    const res = await s.publish();
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, reason);
+  }
 });

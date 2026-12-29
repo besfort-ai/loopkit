@@ -59,7 +59,7 @@ It refuses a change that touches `protectedPaths` (names that count in every fol
 
 What it pushes is one new commit with the reviewed files, title and summary. The builder's own commits and their messages stay on the machine. A yes ends when `main` changes one of the same files before the change is merged.
 
-It merges a pull request itself, once every required check succeeded, no workflow failed and GitHub's own rules allow it. Commits it didn't push are never merged.
+It merges a pull request itself, once every required check succeeded, no workflow failed and GitHub's own rules allow it. Commits it didn't push are never merged. What you leave to a person it never merges either, see [below](#leave-the-merge-to-a-person).
 
 Which checks are required comes from the rules of the branch on GitHub. `requiredChecks` adds more by name, for example `["test", "Analyze (javascript-typescript)"]`. Name every check there that GitHub doesn't require itself, because one that hasn't started yet can't be noticed otherwise. A required check that is missing, still running, skipped, cancelled or neutral holds the merge back. So does a branch without any required check, and rules that can't be read.
 
@@ -72,6 +72,33 @@ Once all workflow runs of the commit are completed, the publisher looks at the r
 A private repository on GitHub's free plan can't have rules, and GitHub says so when it is asked for them. Then the names in `requiredChecks` count alone, for example `"requiredChecks": ["test"]`, and without a name nothing is merged there. GitHub doesn't hold a merge back in such a repository, so name every check that has to be green.
 
 A check that isn't a job of a GitHub Actions workflow needs a token that can also read checks and commit statuses. GitHub doesn't offer the permission for checks on fine-grained personal tokens. The token of a GitHub App can have it. With a token that can't read them, such a check counts as missing, and the lead is told once.
+
+### Leave the merge to a person
+
+Two optional settings of `loop-publish` let agents build and review a change that only a person may merge:
+
+```json
+{
+  "askPaths": ["servers", "*.tf", "deploy/**/production.yml"],
+  "askAlways": false
+}
+```
+
+- `askPaths` holds names and patterns. Like the names in `protectedPaths` they count in every folder, and upper and lower case are the same. `*` stands for any text within one file or folder name, `**` for any folders. A renamed file counts with its old and its new name.
+- `askAlways: true` does the same for every change in this repository.
+
+A change that touches such a file is pushed and opened as a pull request as usual, with the approval of `reviewerTokenFile` if you set it. The publisher never merges it, whatever the checks say:
+
+- The first sentence of the pull request names the files a person has to look at. The lead gets one message with the link, and no second one for a newer version, a cancelled workflow or a missing check.
+- When a person merges or closes it, the lead gets the same result as for any other pull request. Until then the builder works on other tasks.
+- A failed workflow or required check still goes back to the builder.
+- Commits that a person adds stay as they are. If the builder hands over a newer version after that, it isn't pushed, and the lead is told.
+- When `main` changes one of the same files, or the branch gets conflicts, a comment in the pull request says so. The builder gets no task for it, and the branch stays as it is.
+- A pull request that was left to a person stays with a person, also when a newer version doesn't touch these files any more or you change the settings. New settings also count for pull requests that are already open.
+
+`protectedPaths` is stronger: a change to a file that is in both lists is refused, and nothing is pushed. It takes names only, no patterns. To leave one of its defaults, such as `.github`, to a person, set `protectedPaths` without it in the settings of `loop-publish` and `loop-review`.
+
+Only the publisher keeps to these settings. GitHub doesn't know about them. In a private repository without rules it holds nobody back: everyone who may write there can merge, and so can every program with such a token. Where GitHub offers rules, require an approval by a code owner for the same files too.
 
 ## Stop
 
