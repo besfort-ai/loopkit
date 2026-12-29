@@ -22,15 +22,22 @@ const REQUIRED = ['agent', 'builder', 'reportTo', 'mail', 'outbox', 'verdicts', 
 const MAX_VERDICT = 256 * 1024;
 const MAX_NAMES = 50;
 
-function tell(config, to, type, re, subject, body) {
-  const send = (receiver, kind, title, text) => mail(config, ['send', '--to', receiver, '--type', kind, '--re', re, '--subject', oneLine(title)], text);
+function send(config, to, type, re, subject, body, outcome) {
+  const args = ['send', '--to', to, '--type', type, '--re', re, '--subject', oneLine(subject)];
+  if (outcome) args.push('--outcome', outcome);
+  return mail(config, args, body);
+}
+
+// A result for reportTo carries its outcome. A task for the builder has none.
+function tell(config, to, type, re, subject, body, outcome) {
   try {
-    return send(to, type, subject, body);
+    return send(config, to, type, re, subject, body, outcome);
   } catch (err) {
     // The mailbox refused it: the thread is full, because the two sides go in circles, or the text quotes
     // a key. Never re-send the refused body in the fallback.
     const why = oneLine(err.message);
-    return send(config.reportTo, 'result', 'A change needs a look', `The mailbox refused the full text: ${why}`);
+    // Without an outcome it was a task that can't be handed out, so a person has to take over.
+    return send(config, config.reportTo, 'result', re, 'A change needs a look', `The mailbox refused the full text: ${why}`, outcome ?? 'needs-person');
   }
 }
 
@@ -93,7 +100,7 @@ async function publish(config, gh, file) {
     const work = await unpack(config, note, bundle);
     const problem = inspect(config, note, work);
     if (problem) {
-      tell(config, config.reportTo, 'result', note.id, `Not published: ${note.title}`, `The change stays on this machine because ${problem}.`);
+      tell(config, config.reportTo, 'result', note.id, `Not published: ${note.title}`, `The change stays on this machine because ${problem}.`, 'needs-person');
       return 'refused';
     }
     const verdict = verdictFor(config, note, digest);
@@ -118,7 +125,7 @@ async function publish(config, gh, file) {
     const ours = [sha, git(config.repo, ['rev-parse', '--verify', '--quiet', publishedRef(note)]).out];
     if (forPerson && open && !ours.includes(open.head.sha)) {
       const why = `${open.html_url} holds commits by someone else, so this newer version stays on this machine. A person has to decide.`;
-      tell(config, config.reportTo, 'result', note.id, `Not pushed: ${note.title}`, why);
+      tell(config, config.reportTo, 'result', note.id, `Not pushed: ${note.title}`, why, 'needs-person');
       return 'not pushed';
     }
     const text = { title: note.title, body: `${forPerson && `${forPerson}\n\n`}${note.summary}\n\n---\nWritten and reviewed by automated agents.` };
@@ -216,7 +223,7 @@ async function leaveToPerson(config, gh, pr, now, forPerson) {
     keep({ person: true });
   }
   if (!pr.asked) {
-    tell(config, config.reportTo, 'result', pr.id, `Needs a person: ${pr.title}`, `${now.html_url}\n${forPerson}`);
+    tell(config, config.reportTo, 'result', pr.id, `Needs a person: ${pr.title}`, `${now.html_url}\n${forPerson}`, 'needs-person');
     keep({ asked: true });
   }
   await fetchBase(config);
@@ -241,7 +248,7 @@ async function leaveToPerson(config, gh, pr, now, forPerson) {
 async function follow(config, gh, pr) {
   const now = await gh.rest('GET', `/pulls/${pr.number}`);
   if (now.merged || now.state === 'closed') {
-    tell(config, config.reportTo, 'result', pr.id, `${now.merged ? 'Merged' : 'Closed without merging'}: ${pr.title}`, now.html_url);
+    tell(config, config.reportTo, 'result', pr.id, `${now.merged ? 'Merged' : 'Closed without merging'}: ${pr.title}`, now.html_url, now.merged ? 'merged' : 'closed');
     renameSync(prPath(config, pr.thread), join(config.state, 'closed', `${pr.thread}-${pr.number}.json`));
     return '';
   }
@@ -259,7 +266,7 @@ async function follow(config, gh, pr) {
     // The person who was asked works on it.
     if (forPerson) return waits;
     // Somebody else pushed to the branch, so the review doesn't cover it any more.
-    tell(config, config.reportTo, 'result', pr.id, `Changed by someone else: ${pr.title}`, `${now.html_url} holds commits that were not reviewed. A person has to decide.`);
+    tell(config, config.reportTo, 'result', pr.id, `Changed by someone else: ${pr.title}`, `${now.html_url} holds commits that were not reviewed. A person has to decide.`, 'needs-person');
     sentBack();
     return '';
   }
@@ -270,7 +277,7 @@ async function follow(config, gh, pr) {
   for (const run of failed) why.push(await describe(gh, run));
   if (why.length) return sendToBuilder(why);
   if (!forPerson && runs.some((run) => ['cancelled', 'action_required', 'stale'].includes(run.conclusion))) {
-    tell(config, config.reportTo, 'result', pr.id, `Needs a look: ${pr.title}`, `A workflow was cancelled or waits for a person: ${now.html_url}`);
+    tell(config, config.reportTo, 'result', pr.id, `Needs a look: ${pr.title}`, `A workflow was cancelled or waits for a person: ${now.html_url}`, 'needs-person');
     sentBack();
     return '';
   }
@@ -282,7 +289,7 @@ async function follow(config, gh, pr) {
   if (forPerson) return waits;
   if (runs.every((run) => ['skipped', 'neutral'].includes(run.conclusion))) {
     if (pr.told !== 'all-skipped') {
-      tell(config, config.reportTo, 'result', pr.id, `Not merged: ${pr.title}`, `${now.html_url} waits because every workflow run was skipped or neutral.`);
+      tell(config, config.reportTo, 'result', pr.id, `Not merged: ${pr.title}`, `${now.html_url} waits because every workflow run was skipped or neutral.`, 'waiting');
       save(config, { ...pr, told: 'all-skipped' });
     }
     return `pull request ${pr.number}: all workflows skipped`;
@@ -290,7 +297,7 @@ async function follow(config, gh, pr) {
   if (open) {
     // Once, and it stays in view: the merge follows as soon as the check or the rules are put right.
     if (open.stuck && pr.told !== open.stuck) {
-      tell(config, config.reportTo, 'result', pr.id, `Not merged: ${pr.title}`, `${now.html_url} waits because ${open.stuck}.`);
+      tell(config, config.reportTo, 'result', pr.id, `Not merged: ${pr.title}`, `${now.html_url} waits because ${open.stuck}.`, 'waiting');
       save(config, { ...pr, told: open.stuck });
     }
     return `pull request ${pr.number}: ${open.why}`;

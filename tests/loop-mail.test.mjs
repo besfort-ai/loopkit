@@ -151,3 +151,41 @@ test('a file broken by one agent does not blind the overseer', (t) => {
   assert.equal(agents.relay.stale, true);
   assert.equal(agents.app.stale, false);
 });
+
+const result = ['send', '--to', 'project', '--type', 'result', '--subject', 'Done'];
+
+test('a result carries its outcome to the inbox and the thread', (t) => {
+  const { ok } = mailbox(t);
+  const { id } = ok('project', task, 'x');
+  for (const outcome of ['built', 'unchanged', 'merged', 'closed', 'waiting', 'needs-person', 'parked']) {
+    ok('relay', [...result, '--re', id, '--outcome', outcome], 'x');
+  }
+  const want = ['built', 'unchanged', 'merged', 'closed', 'waiting', 'needs-person', 'parked'].sort();
+  assert.deepEqual(ok('project', ['inbox']).messages.map((m) => m.outcome).sort(), want);
+  assert.deepEqual(ok('project', ['thread', id]).filter((m) => m.type === 'result').map((m) => m.outcome).sort(), want);
+});
+
+test('an unknown outcome, and an outcome on another type, are refused', (t) => {
+  const { root, run } = mailbox(t);
+  for (const outcome of ['finished', 'Merged', '', 'constructor', 'merged\nto: app']) {
+    const res = run('relay', [...result, '--outcome', outcome], 'x');
+    assert.equal(res.code, 1, outcome);
+    assert.match(res.err, /--outcome must be one of built, /);
+  }
+  const res = run('project', [...task, '--outcome', 'merged'], 'x');
+  assert.equal(res.code, 1);
+  assert.match(res.err, /--outcome is only for type result/);
+  assert.deepEqual(readdirSync(root), ['mail.json']);
+});
+
+test('a result without an outcome is still read, one written by hand with a wrong one is reported', (t) => {
+  const { root, ok } = mailbox(t);
+  mkdirSync(join(root, 'mail', 'relay'), { recursive: true });
+  const write = (name, head) => writeFileSync(join(root, 'mail', 'relay', name), `---\nto: project\n${head}\nsubject: s\n---\nbody\n`);
+  write('20261221T220000000Z-00000001.md', 'type: result');
+  write('20261221T220000000Z-00000002.md', 'type: result\noutcome: finished');
+  write('20261221T220000000Z-00000003.md', 'type: note\noutcome: merged');
+  const inbox = ok('project', ['inbox']);
+  assert.deepEqual(inbox.messages.map((m) => [m.id.slice(-1), 'outcome' in m]), [['1', false]]);
+  assert.deepEqual(inbox.problems.map((p) => p.reason), ['unknown outcome "finished"', 'only a result has an outcome']);
+});

@@ -103,6 +103,7 @@ test('a finished task leaves as a bundle, a report and a cost', (t) => {
   assert.equal(s.relay().done, 1);
   assert.equal(s.relay().costUsd, 1);
   assert.equal(s.reports()[0].type, 'result');
+  assert.equal(s.reports()[0].outcome, 'built');
   const note = JSON.parse(readFileSync(join(s.dir, 'outbox', `${task}.json`), 'utf8'));
   assert.equal(note.branch, `task/${task}`);
   s.git(join(s.dir, 'origin'), 'fetch', '-q', join(s.dir, 'outbox', `${task}.bundle`), `${note.branch}:${note.branch}`);
@@ -128,6 +129,7 @@ test('a claim of "done" with a red check is sent back, then parked after three a
   assert.match(s.calls()[1].prompt, /test -f new\.txt: exit 1/);
   assert.equal(s.relay().parked, 1);
   assert.equal(s.relay().costUsd, 3);
+  assert.equal(s.reports()[0].outcome, 'parked');
   assert.ok(!existsSync(join(s.dir, 'outbox')));
 });
 
@@ -148,6 +150,7 @@ test('the money limit counts over all attempts of a task', (t) => {
   assert.equal(second[second.indexOf('--max-budget-usd') + 1], '1.00');
   assert.equal(s.relay().parked, 1);
   assert.match(s.reports()[0].subject, /money limit/);
+  assert.equal(s.reports()[0].outcome, 'parked');
 });
 
 test('a run that hangs is ended', (t) => {
@@ -298,6 +301,7 @@ test('a question from another agent is answered read-only', (t) => {
   s.send('question', 'app');
   s.run();
   assert.equal(s.mail(['inbox', '--as', 'app']).messages[0].type, 'answer');
+  assert.equal(s.mail(['inbox', '--as', 'app']).messages[0].outcome, undefined);
   const { args } = s.calls()[0];
   assert.equal(args[args.indexOf('--tools') + 1], 'Read,Grep,Glob');
   assert.ok(!existsSync(join(s.dir, 'outbox')));
@@ -647,6 +651,7 @@ test('a secret in a file or title is never committed to the task branch', (t) =>
   assert.equal(s.run().status, 0);
   assert.equal(s.git(join(s.dir, 'repo'), 'rev-list', '--count', `origin/main..task/${id}`), '0');
   assert.match(s.reports()[0].subject, /secret/);
+  assert.equal(s.reports()[0].outcome, 'parked');
 });
 
 test('empty untracked sandbox stub files are removed before commit while real files stay', (t) => {
@@ -670,4 +675,26 @@ test('empty untracked sandbox stub files are removed before commit while real fi
   assert.equal(s.run().status, 0);
   const files = s.git(join(s.dir, 'repo'), 'diff', '--name-only', `origin/main..task/${id}`).split('\n').filter(Boolean).sort();
   assert.deepEqual(files, ['new.txt', 'package.json']);
+});
+
+const parked = { structured_output: { state: 'parked', title: 'Needs a key', summary: 'The key is missing.' } };
+for (const [name, plan, outcome, subject] of [
+  ['that the agent parks', { out: parked }, 'parked', 'Parked: Needs a key'],
+  ['that ends without a change has nothing left to publish', { out: done('Nothing to do') }, 'unchanged', 'Nothing to do'],
+]) {
+  test(`a task ${name}`, (t) => {
+    const s = setup(t, [plan], { checks: [] });
+    s.send();
+    assert.equal(s.run().status, 0);
+    assert.deepEqual(s.reports().map((m) => [m.outcome, m.subject]), [[outcome, subject]]);
+  });
+}
+
+test('a report whose text the mailbox refuses keeps its outcome', (t) => {
+  const out = { structured_output: { state: 'parked', title: 'Needs a key', summary: `ghp_${'a'.repeat(36)}` } };
+  const s = setup(t, [{ out }]);
+  s.send();
+  assert.equal(s.run().status, 0);
+  assert.match(s.reports()[0].body, /refused by the mailbox/);
+  assert.equal(s.reports()[0].outcome, 'parked');
 });
