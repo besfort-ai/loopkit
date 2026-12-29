@@ -498,3 +498,22 @@ test('a secret in a file or title is never committed to the task branch', (t) =>
   assert.equal(s.git(join(s.dir, 'repo'), 'rev-list', '--count', `origin/main..task/${id}`), '0');
   assert.match(s.reports()[0].subject, /secret/);
 });
+
+test('empty untracked sandbox stub files are removed before commit while real files stay', (t) => {
+  const s = setup(t, [{
+    write: {
+      'new.txt': 'ok\n',
+      '.env': '',
+      '.env.local': '',
+      '.gitmodules': '',
+      '.npmrc': '',
+      'yarn.lock': '',
+      'package.json': '{"name":"real"}\n',
+    },
+    out: done('Add file cleanly'),
+  }]);
+  const { id } = s.send();
+  assert.equal(s.run().status, 0);
+  const files = s.git(join(s.dir, 'repo'), 'diff', '--name-only', `origin/main..task/${id}`).split('\n').filter(Boolean).sort();
+  assert.deepEqual(files, ['new.txt', 'package.json']);
+});

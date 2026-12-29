@@ -7,7 +7,7 @@
 // checks, so "tests pass" is never a claim of the model. Finished work leaves as a git bundle in the
 // outbox. The runner holds no key that can push: publishing belongs to another program under
 // another OS user, so nothing the model does here can reach that key.
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { askClaude } from './lib/claude.mjs';
@@ -82,6 +82,23 @@ function chooseModel(config, msg, attempt) {
   return { model: config.model, effort: config.effort };
 }
 
+// Sandboxed command runners (such as bubblewrap) can leave 0-byte untracked mount stubs at the
+// repository root after the agent exits. Remove those empty stubs before staging so they never
+// enter a commit; non-empty or already-tracked files are never touched.
+const SANDBOX_STUB = /^(\.env(\..+)?|\.gitmodules|\.npmrc|\.yarnrc(\.yml)?|bunfig\.toml|package(-lock)?\.json|pnpm-lock\.yaml|yarn\.lock)$/;
+
+function cleanSandboxStubs(tree) {
+  const untracked = mustGit(tree.path, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean);
+  for (const file of untracked) {
+    if (!SANDBOX_STUB.test(file)) continue;
+    const full = join(tree.path, file);
+    try {
+      const st = lstatSync(full);
+      if (st.isFile() && st.size === 0) rmSync(full, { force: true });
+    } catch {}
+  }
+}
+
 function stagedHasSecret(config, tree, extra = '') {
   const staged = mustGit(tree.path, [...DIFF, '--cached', '--unified=0', '--merge-base', baseRef(config)]);
   return hasSecret(`${staged}\n${extra}`);
@@ -126,6 +143,7 @@ function buildPrompt(config, msg, history, tree, lastFailure) {
 
 async function runChecks(config, tree, result) {
   const cwd = tree.path;
+  cleanSandboxStubs(tree);
   mustGit(cwd, ['add', '--all']);
   const added = mustGit(cwd, [...DIFF, '--cached', '--unified=0', '--merge-base', baseRef(config)]);
   const found = findForbidden(config.forbidden, { diff: added, title: result.title, summary: result.summary });
@@ -179,7 +197,7 @@ async function handle(config, msg) {
 
   const end = (outcome, subject, body) => {
     if (tree) {
-      if (outcome === 'parked' && !readOnly) commitSafe(config, tree, 'Unfinished work');
+      if (outcome === 'parked' && !readOnly) { cleanSandboxStubs(tree); commitSafe(config, tree, 'Unfinished work'); }
       dropWorktree(config, tree);
     }
     report(config, msg, readOnly ? 'answer' : 'result', subject, body);
@@ -230,6 +248,7 @@ async function handle(config, msg) {
       if (readOnly) return end('done', result.title, result.summary);
       state.lastFailure = await runChecks(config, tree, result);
       if (!state.lastFailure) {
+        cleanSandboxStubs(tree);
         mustGit(tree.path, ['add', '--all']);
         if (stagedHasSecret(config, tree, `${result.title}\n${result.summary}`)) {
           git(tree.path, ['reset', '--quiet']);
