@@ -17,8 +17,10 @@ import { ID, hasSecret, writeAtomic } from './lib/files.mjs';
 import { DIFF, Unavailable, baseRef, cleanEnv, fence, findForbidden, git, loadConfig, mail, mustGit, mustNetworkGit, networkGit, oneLine, run, sleep, stopOnSignal } from './lib/proc.mjs';
 import { MAX_PUBLIC_TEXT, textProblem } from './lib/public-text.mjs';
 import { SECRET, cleanSandboxStubs, commitSafe, continueFrom, keepWork, stagedHasSecret } from './lib/unfinished.mjs';
+import { readVisibility } from './lib/visibility.mjs';
 
 const DEFAULTS = {
+  visibilityFile: '',
   base: 'main',
   checks: [],
   forbidden: [],
@@ -134,7 +136,10 @@ function commitAll(tree, title) {
   mustGit(tree.path, ['commit', '--quiet', '--no-verify', '-m', title]);
 }
 
-function buildPrompt(config, msg, history, tree, lastFailure, draft) {
+const FOR_PUBLIC = `- The repository is public. Everything you write may be read by the public: code, comments, errors, page text, docs, title and publicText. Say what the software does and why. Leave out milestone or phase names, task, ticket and decision numbers, plans, and who asked for it.`;
+const FOR_PRIVATE = `- The repository is private. Only people with access to it read what you write, so code, comments and docs may hold internal content where it helps them. Never write down a secret. Say in title and publicText what the software does and why, without task or ticket numbers.`;
+
+function buildPrompt(config, msg, history, tree, lastFailure, draft, isPrivate) {
   const { code, wrap } = fence();
   const parts = [
     `You work alone on one task in the git repository in the current folder. Nobody can answer you while you work.`,
@@ -142,7 +147,7 @@ function buildPrompt(config, msg, history, tree, lastFailure, draft) {
     `- Follow AGENTS.md. Do only what the task asks. Write the failing test first when you change behaviour.`,
     `- Don't commit, push or open pull requests. The program that started you does that after its own checks.`,
     `- Never weaken, skip or delete a test or a check to get green.`,
-    `- Everything you write may be read by the public: code, comments, errors, page text, docs, title and publicText. Say what the software does and why. Leave out milestone or phase names, task, ticket and decision numbers, plans, and who asked for it.`,
+    isPrivate ? FOR_PRIVATE : FOR_PUBLIC,
     `- Give two texts. publicText goes into the commit and the pull request: for somebody who reads the code, what the whole change on this branch does and why, anything a reader has to know such as a change that breaks something, and one or two lines on the tests. At most ${MAX_PUBLIC_TEXT} characters. workNotes stay private: what didn't run and why, what is left, patches for somebody else, anything about the machine. None of that goes into title or publicText.`,
     `- forPerson is for what a person has to do before the task is finished, such as a patch for a file you may not change, a setting, a key or a trial that needs another machine. A wish or an idea doesn't belong there. It is private like workNotes. At most ${MAX_FOR_PERSON} characters: the rest is cut, and a patch that is cut can't be applied. Say all that is still left for the whole change on this branch, also what an earlier result already said. Leave it empty when nothing is left.`,
     `- If the task needs a decision, a key or an account you don't have, stop and answer with state "parked" and say exactly what is missing.`,
@@ -356,7 +361,9 @@ async function handle(config, day, msg) {
         }
         const granted = Math.min(budget, day.left());
         const history = mail(config, ['thread', msg.id]).filter((m) => m.id <= msg.id);
-        const prompt = buildPrompt(config, msg, history, tree, state.lastFailure, draft.note);
+        const visibility = readVisibility(config);
+        if (visibility.problem) console.error(`${new Date().toISOString()} ${msg.id} ${visibility.problem}`);
+        const prompt = buildPrompt(config, msg, history, tree, state.lastFailure, draft.note, visibility.private);
         const { model, effort } = chooseModel(config, msg, history, attempt);
         result = await askClaude(config, {
           cwd: tree.path,
@@ -477,7 +484,7 @@ function lock(config) {
 async function main() {
   const { values } = parseArgs({ options: { config: { type: 'string' }, once: { type: 'boolean' } } });
   if (!values.config) throw new Error('usage: loop-run --config loop.run.json [--once]');
-  const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['mail', 'repo', 'work', 'outbox'] });
+  const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['mail', 'repo', 'work', 'outbox', 'visibilityFile'] });
   stopOnSignal(config);
   lock(config);
   const day = dayBudget(config, join(config.work, 'day-costs.run.json'));

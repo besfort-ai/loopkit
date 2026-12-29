@@ -18,8 +18,9 @@ import { github } from './lib/github.mjs';
 import { OUTBOX_DEFAULTS, changedFiles, cleanName, collect, fetchBase, inspect, isOutdated, mainChanged, matchesPath, meetingPoint, readRegular, unpack } from './lib/outbox.mjs';
 import { git, loadConfig, mail, mustGit, mustNetworkGit, oneLine, sleep, stopOnSignal, tail } from './lib/proc.mjs';
 import { findWorkNotes, textProblem } from './lib/public-text.mjs';
+import { askVisibility, readVisibility, writeVisibility } from './lib/visibility.mjs';
 
-const DEFAULTS = { ...OUTBOX_DEFAULTS, requiredChecks: [], askPaths: [], askAlways: false, reviewerTokenFile: '', pollSeconds: 60, networkMinutes: 10, stopSeconds: 10 };
+const DEFAULTS = { ...OUTBOX_DEFAULTS, visibilityFile: '', requiredChecks: [], askPaths: [], askAlways: false, reviewerTokenFile: '', pollSeconds: 60, networkMinutes: 10, stopSeconds: 10 };
 const REQUIRED = ['agent', 'builder', 'reportTo', 'mail', 'outbox', 'verdicts', 'repo', 'state', 'slug', 'tokenFile'];
 const MAX_VERDICT = 256 * 1024;
 const MAX_NAMES = 50;
@@ -97,7 +98,8 @@ function reviewedCommit(config, note, sha, { start, at }) {
   return meetingPoint(config, commit) === start ? commit : '';
 }
 
-async function publish(config, gh, file) {
+// "again" collects the digests of the changes that need a new review.
+async function publish(config, gh, file, again) {
   const { note, digest, bundle } = collect(config, file, join(config.state, 'incoming'));
   try {
     const work = await unpack(config, note, bundle);
@@ -139,6 +141,12 @@ async function publish(config, gh, file) {
       if (note.forPerson && saved.number) save(config, { ...saved, forPerson: note.forPerson });
       return 'not pushed';
     }
+    // A yes for a private repository let internal content through. Asked as late as possible, and an error stops here.
+    if (verdict.private === true && !(await askVisibility(gh))) {
+      if (!config.visibilityFile) throw new Error('the review was for a private repository, and it is public now. Set visibilityFile, so that the reviewer hears of it');
+      again.push(digest);
+      return '';
+    }
     const text = { title: note.title, body: `${forPerson && `${forPerson}\n\n`}${note.publicText}\n\n---\nWritten and reviewed by automated agents.` };
     // The text first: if GitHub fails here, nothing is half done.
     if (open) await gh.rest('PATCH', `/pulls/${open.number}`, text);
@@ -151,7 +159,7 @@ async function publish(config, gh, file) {
       const keep = note.workNotes || note.forPerson || findWorkNotes(String(verdict.text ?? ''));
       await reviewer.rest('POST', `/pulls/${number}/reviews`, { commit_id: sha, event: 'APPROVE', body: String((!keep && verdict.text) || 'Approved by automated review.') });
     }
-    save(config, { number, thread: note.thread, id: note.id, ...text, sha, start: verdict.start, main: verdict.main, person: Boolean(forPerson), asked, forPerson: note.forPerson });
+    save(config, { number, thread: note.thread, id: note.id, ...text, sha, start: verdict.start, main: verdict.main, person: Boolean(forPerson), asked, forPerson: note.forPerson, private: verdict.private === true });
     return `pull request ${number}`;
   } finally {
     rmSync(bundle, { force: true });
@@ -327,6 +335,9 @@ async function follow(config, gh, pr) {
     sentBack();
     return '';
   }
+  if (pr.private && !(await askVisibility(gh))) {
+    return sendToBuilder(['The change was reviewed for a private repository, and the repository is public now. Take out what is internal and hand it over again for a new review, also when there is nothing to take out.']);
+  }
   await gh.rest('PUT', `/pulls/${pr.number}/merge`, { sha: pr.sha, merge_method: 'squash', commit_title: `${pr.title} (#${pr.number})`, commit_message: pr.body });
   return '';
 }
@@ -334,11 +345,23 @@ async function follow(config, gh, pr) {
 async function pass(config, gh) {
   const failures = [];
   const waiting = [];
+  // Each round, so that the answer stays fresh. Without a new one the last one stays and runs out after a day.
+  const tellVisibility = async (again) => {
+    if (!config.visibilityFile) return;
+    try {
+      writeVisibility(config, await askVisibility(gh), again);
+    } catch (err) {
+      failures.push(`public or private: ${err.message}`);
+    }
+  };
+  const before = readVisibility(config).again;
+  await tellVisibility(before);
+  const again = [];
   const files = existsSync(config.outbox) ? readdirSync(config.outbox).filter((f) => f.endsWith('.json')).sort() : [];
   for (const file of files) {
     try {
       if (existsSync(join(config.state, 'handled', file))) continue;
-      const outcome = await publish(config, gh, file);
+      const outcome = await publish(config, gh, file, again);
       if (!outcome) {
         waiting.push(`review of ${file}`);
         continue;
@@ -349,6 +372,7 @@ async function pass(config, gh) {
       failures.push(`${file}: ${err.message}`);
     }
   }
+  if (again.join() !== before.join()) await tellVisibility(again);
   for (const file of readdirSync(config.state).filter((f) => f.endsWith('.json'))) {
     try {
       const open = await follow(config, gh, JSON.parse(readFileSync(join(config.state, file), 'utf8')));
@@ -366,7 +390,7 @@ async function pass(config, gh) {
 async function main() {
   const { values } = parseArgs({ options: { config: { type: 'string' }, once: { type: 'boolean' } } });
   if (!values.config) throw new Error('usage: loop-publish --config loop.publish.json [--once]');
-  const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['mail', 'outbox', 'verdicts', 'repo', 'state', 'tokenFile', 'reviewerTokenFile'] });
+  const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['mail', 'outbox', 'verdicts', 'repo', 'state', 'tokenFile', 'reviewerTokenFile', 'visibilityFile'] });
   const names = config.requiredChecks;
   if (!Array.isArray(names) || !names.every((name) => typeof name === 'string' && name.trim())) {
     throw new Error(`requiredChecks in ${values.config} has to be a list of names, for example ["test"]`);

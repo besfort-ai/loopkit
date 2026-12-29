@@ -1300,3 +1300,22 @@ test('stdout and stderr of a check stay in the order they were written', (t) => 
   s.run();
   assert.match(s.reports()[0].body, /one\ntwo\nthree/);
 });
+
+test('the builder is told whether the repository is public or private, and public without a fresh answer', (t) => {
+  const s = setup(t, Array.from({ length: 4 }, () => ({ write: { 'new.txt': 'hi\n' }, out: done() })), { visibilityFile: 'visibility.json' });
+  const promptWith = (answer) => {
+    if (answer) writeFileSync(join(s.dir, 'visibility.json'), JSON.stringify(answer));
+    s.send();
+    const res = s.run();
+    assert.equal(res.status, 0, res.stderr);
+    return s.calls().at(-1).prompt;
+  };
+  const hours = (count) => new Date(Date.now() - count * 3600_000).toISOString();
+  assert.match(promptWith(), /- The repository is public\./, 'no answer');
+  assert.match(promptWith({ private: true, at: hours(25) }), /- The repository is public\./, 'an old answer');
+  assert.match(promptWith({ private: false, at: hours(1) }), /- The repository is public\./);
+  const prompt = promptWith({ private: true, at: hours(1) });
+  assert.match(prompt, /- The repository is private\./);
+  assert.doesNotMatch(prompt, /may be read by the public/);
+  assert.match(prompt, /publicText goes into the commit[^\n]*workNotes stay private/, 'the split stays');
+});
