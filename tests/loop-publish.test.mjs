@@ -52,6 +52,7 @@ async function fakeGitHub(t, origin) {
     if (pr && req.method === 'PATCH' && hub.down) return send({ message: 'down' }, 502);
     if (pr && req.method === 'PATCH') Object.assign(pr, body);
     if (pr) return send(fresh(pr));
+    if (path === '/repos/o/r/rules/branches/main' && hub.noRules) return send(hub.noRules.body, hub.noRules.status);
     if (path === '/repos/o/r/rules/branches/main') return hub.rules ? send(page(hub.rules)) : send({ message: 'Resource not accessible' }, 403);
     if (path === '/repos/o/r/branches/main') return send({ name: 'main', protection: hub.protection });
     if (path.endsWith('/check-runs')) return hub.checks ? send(wrap('check_runs', hub.checks)) : send({ message: 'Resource not accessible' }, 403);
@@ -647,6 +648,59 @@ test('rules that can not be read stop the merge', async (t) => {
   assert.equal(res.status, 1);
   assert.match(res.stderr, /rules\/branches\/main.*403/);
   assert.equal(s.hub.merges.length, 0);
+});
+
+// What GitHub says about a private repository on its free plan.
+const FREE = {
+  message: 'Upgrade to GitHub Pro or make this repository public to enable this feature.',
+  documentation_url: 'https://docs.github.com/rest/repos/rules#get-rules-for-a-branch',
+  status: '403',
+};
+
+test('a private repository that can have no rules goes by the names in the settings alone', async (t) => {
+  const free = { status: 403, body: FREE };
+  await t.test('all of them green: merged', async (t) => {
+    const s = await ready(t, (hub) => (hub.noRules = free), { requiredChecks: ['tests'] });
+    assert.equal(s.res.status, 0, s.res.stderr);
+    assert.equal(s.hub.merges.length, 1);
+  });
+  await t.test('one is missing: not merged', async (t) => {
+    const s = await ready(t, (hub) => Object.assign(hub, { noRules: free, checks: [], statuses: [] }), { requiredChecks: ['tests', 'scan'] });
+    assert.equal(s.res.status, 0, s.res.stderr);
+    assert.equal(s.hub.merges.length, 0);
+    assert.match(note(s), /scan is missing/);
+  });
+  await t.test('one was skipped: not merged', async (t) => {
+    const s = await ready(t, (hub, run) => {
+      hub.noRules = free;
+      run.jobs.push(job('scan', 'skipped'));
+    }, { requiredChecks: ['tests', 'scan'] });
+    assert.equal(s.hub.merges.length, 0);
+    assert.match(note(s), /scan is skipped/);
+  });
+  await t.test('no names: not merged, and the lead hears what to do', async (t) => {
+    const s = await ready(t, (hub) => (hub.noRules = free));
+    assert.equal(s.res.status, 0, s.res.stderr);
+    assert.equal(s.hub.merges.length, 0);
+    assert.match(s.inbox('lead')[0].body, /name the checks in requiredChecks/);
+  });
+});
+
+test('any other refusal of the rules stops the merge', async (t) => {
+  const cases = {
+    'a token without the right': { status: 403, body: { message: 'Resource not accessible by integration' } },
+    'the words in another place': { status: 403, body: { message: 'Forbidden', hint: FREE.message } },
+    'another status with the same words': { status: 404, body: FREE },
+    'a failure of GitHub': { status: 502, body: { message: 'down' } },
+  };
+  for (const [name, noRules] of Object.entries(cases)) {
+    await t.test(name, async (t) => {
+      const s = await ready(t, (hub) => (hub.noRules = noRules), { requiredChecks: ['tests'] });
+      assert.equal(s.res.status, 1);
+      assert.match(s.res.stderr, new RegExp(`rules/branches/main.*${noRules.status}`));
+      assert.equal(s.hub.merges.length, 0);
+    });
+  }
 });
 
 test('checks of other apps, commit statuses and the older branch protection count too', async (t) => {

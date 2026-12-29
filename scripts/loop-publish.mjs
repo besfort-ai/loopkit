@@ -115,10 +115,22 @@ async function describe(gh, run) {
   return `${run.name} failed (${where.join(', ')}). See ${run.html_url}`;
 }
 
+// GitHub has no rules for a private repository on its free plan and answers exactly like this. Then there are none.
+// Any other refusal, such as a token without the right, says nothing about the rules and stops the merge.
+const HAS_NO_RULES = /"message":\s*"Upgrade to GitHub \w+ or make this repository public/;
+async function branchRules(gh, base) {
+  try {
+    return await gh.list(`/rules/branches/${base}`);
+  } catch (err) {
+    if (err.status === 403 && HAS_NO_RULES.test(err.message)) return [];
+    throw err;
+  }
+}
+
 // The names of the checks a merge needs: from the rulesets, the older branch protection and the settings.
 async function requiredChecks(config, gh) {
   const base = encodeURIComponent(config.base);
-  const rules = await gh.list(`/rules/branches/${base}`);
+  const rules = await branchRules(gh, base);
   const { protection } = await gh.rest('GET', `/branches/${base}`);
   const inRules = rules.filter((rule) => rule.type === 'required_status_checks').flatMap((rule) => rule.parameters.required_status_checks);
   return [...new Set([...inRules.map((check) => check.context), ...(protection?.required_status_checks?.contexts ?? []), ...config.requiredChecks])];
