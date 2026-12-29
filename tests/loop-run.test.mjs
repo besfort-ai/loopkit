@@ -815,3 +815,250 @@ test('very long work notes are cut, so that note and report still arrive', (t) =
   assert.match(note.workNotes, /cut/);
   assert.match(s.reports()[0].body, /line of a patch/);
 });
+
+const KEY = `ghp_${'a'.repeat(36)}`;
+const limit = (more = {}) => ({ is_error: true, subtype: 'error_max_budget_usd', total_cost_usd: 5, ...more });
+const branchOf = (s, task) => {
+  const show = (...args) => s.git(join(s.dir, 'repo'), ...args);
+  return {
+    name: `task/${task}`,
+    commit: show('rev-parse', `task/${task}`),
+    files: show('diff', '--name-only', `origin/main...task/${task}`).split('\n').filter(Boolean).sort(),
+  };
+};
+// A task whose runner was cut off: it is claimed and its folder is there.
+function cutOff(s) {
+  const { id: task } = s.send();
+  s.mail(['claim', task, '--as', 'relay']);
+  const tree = join(s.dir, 'work', task);
+  s.git(join(s.dir, 'repo'), 'worktree', 'add', '-q', '-b', `task/${task}`, tree, 'origin/main');
+  return { task, tree };
+}
+// Runs one task to its end and returns its report. Unfinished work must reach nobody else.
+function park(s, task = s.send().id) {
+  const res = s.run();
+  assert.equal(res.status, 0, res.stderr);
+  const report = s.reports().at(-1);
+  assert.equal(report.outcome, 'parked');
+  assert.ok(!existsSync(join(s.dir, 'outbox')), 'nothing is handed over');
+  assert.equal(s.git(join(s.dir, 'origin'), 'branch', '--format=%(refname:short)'), 'main', 'nothing is pushed');
+  assert.deepEqual(readdirSync(join(s.dir, 'work')), []);
+  return { task, ...report };
+}
+
+test('at the money limit the report names the branch, the commit, the files and the last text', (t) => {
+  const s = setup(t, [{ write: { 'README.md': 'one\ntwo\n', 'new.txt': 'hi\n' }, out: limit({ result: 'The second file is missing.' }) }]);
+  const { task, subject, body } = park(s);
+  const { name, commit, files } = branchOf(s, task);
+  assert.match(subject, /money limit/);
+  assert.match(body, /^Spent about USD 5\.00 of 5\./);
+  assert.ok(body.includes(name) && body.includes(commit), body);
+  assert.match(body, /README\.md \(\+2 -1\)\n.*new\.txt \(\+1 -0\)/);
+  assert.match(body, /The second file is missing\./);
+  assert.deepEqual(files, ['README.md', 'new.txt']);
+  assert.equal(s.calls().length, 1, 'no call after the limit');
+});
+
+test('work that is only new files is kept, without sandbox stubs', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n', '*.md': 'odd name\n', '.env': '', '.gitignore': '.npmrc\n', '.npmrc': '' }, out: limit() }]);
+  const { task, body } = park(s);
+  assert.deepEqual(branchOf(s, task).files, ['*.md', '.gitignore', 'new.txt']);
+  assert.doesNotMatch(body, /\.env|\.npmrc|last text/);
+});
+
+test('without any change the report says so', (t) => {
+  const s = setup(t, [{ out: limit() }]);
+  const { task, body } = park(s);
+  assert.match(body, /no unfinished work/);
+  assert.doesNotMatch(body, /Continue-from/);
+  assert.equal(s.git(join(s.dir, 'repo'), 'rev-list', '--count', `origin/main..task/${task}`), '0');
+});
+
+for (const [name, write, kept] of [
+  ['a new file', { 'leak.txt': `${KEY}\n`, 'new.txt': 'hi\n' }, ['new.txt']],
+  ['a file git knows', { 'README.md': `${KEY}\n`, 'new.txt': 'hi\n' }, ['new.txt']],
+  ['the only file', { 'leak.txt': `${KEY}\n` }, []],
+]) {
+  test(`a secret in ${name} is not committed, and the report shows neither files nor text`, (t) => {
+    const s = setup(t, [{ write, out: limit({ result: 'Some last words.' }) }]);
+    const { task, body } = park(s);
+    const { name: branch, files } = branchOf(s, task);
+    assert.deepEqual(files, kept);
+    assert.match(body, /looks like a secret/);
+    assert.doesNotMatch(body, /ghp_|leak\.txt|README|new\.txt|last words/);
+    assert.equal(body.includes(branch), kept.length > 0, body);
+  });
+}
+
+test('a secret that is on the branch already lets nothing more onto it', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: limit() }]);
+  const { task, tree } = cutOff(s);
+  writeFileSync(join(tree, 'leak.txt'), `${KEY}\n`);
+  s.git(tree, 'add', 'leak.txt');
+  s.git(tree, 'commit', '-qm', 'by hand');
+  const { body } = park(s, task);
+  assert.deepEqual(branchOf(s, task).files, ['leak.txt']);
+  assert.match(body, /looks like a secret/);
+  assert.doesNotMatch(body, /leak\.txt|new\.txt|Continue-from/);
+});
+
+test('a secret hides the title and the reason of a parked task too', (t) => {
+  const write = { 'leak.txt': `${KEY}\n` };
+  const own = setup(t, [{ write, out: { structured_output: { state: 'parked', title: 'Odd title', publicText: 'Odd text.', workNotes: '' } } }]);
+  const first = park(own);
+  assert.match(first.subject, /looks like a secret/);
+  assert.doesNotMatch(`${first.subject}\n${first.body}`, /Odd/);
+  const red = setup(t, [{ write, out: done() }], { maxAttempts: 1, checks: ['echo odd output; exit 1'] });
+  assert.doesNotMatch(park(red).body, /odd output|leak\.txt/);
+});
+
+test('more than 40 files are counted, not listed', (t) => {
+  const s = setup(t, [{ write: Object.fromEntries(Array.from({ length: 43 }, (_, i) => [`f${i}.txt`, 'x\n'])), out: limit() }]);
+  const { task, body } = park(s);
+  assert.equal(branchOf(s, task).files.length, 43);
+  assert.equal(body.match(/f\d+\.txt/g).length, 40);
+  assert.match(body, /3 more/);
+});
+
+test('large and ignored files are left out and named, also when an earlier attempt had them staged', (t) => {
+  const write = { '.gitignore': '*.log\n', 'debug.log': 'x\n', 'big.bin': 'x'.repeat(1024 * 1024 + 1), 'small.txt': 'x\n' };
+  const s = setup(t, [{ write, out: { ...done(), total_cost_usd: 4 } }, { out: limit({ total_cost_usd: 1 }) }]);
+  const { task, body } = park(s);
+  assert.deepEqual(branchOf(s, task).files, ['.gitignore', 'small.txt']);
+  assert.match(body, /too large.*big\.bin/);
+  assert.match(body, /ignores.*debug\.log/);
+});
+
+test('new files beyond 20 MB together are left out and named, and a small one after them is kept', (t) => {
+  const files = Array.from({ length: 22 }, (_, i) => `f${i + 10}.txt`);
+  const s = setup(t, [{ write: { ...Object.fromEntries(files.map((file) => [file, 'x'.repeat(1_000_000)])), 'small.txt': 'x\n' }, out: limit() }]);
+  const { task, body } = park(s);
+  assert.deepEqual(branchOf(s, task).files, [...files.slice(0, 20), 'small.txt']);
+  assert.match(body, /^Left out and gone.*too large.*: f30\.txt, f31\.txt$/m);
+});
+
+test('a second attempt that hits the limit reports the work, the reason and the text of the first', (t) => {
+  const s = setup(t, [{ write: { 'half.txt': 'hi\n' }, out: { ...answer('Adds half of it.'), total_cost_usd: 4 } }, { write: { 'more.txt': 'hi\n' }, out: limit({ total_cost_usd: 1 }) }]);
+  const { task, body } = park(s);
+  assert.deepEqual(branchOf(s, task).files, ['half.txt', 'more.txt']);
+  assert.match(body, /test -f new\.txt: exit 1/);
+  assert.match(body, /Adds half of it\./);
+  assert.match(body, /more\.txt \(\+1 -0\)/);
+});
+
+for (const [name, plan] of [
+  ['parked after its last attempt', { out: answer('Adds a file.') }],
+  ['the agent parks itself', { out: { structured_output: { state: 'parked', title: 'Needs a key', publicText: 'The key is missing.', workNotes: '' } } }],
+]) {
+  test(`the work of a task ${name} is kept and reported`, (t) => {
+    const s = setup(t, [{ write: { 'half.txt': 'hi\n' }, ...plan }], { maxAttempts: 1 });
+    const { task, body } = park(s);
+    const { name: branch, commit, files } = branchOf(s, task);
+    assert.deepEqual(files, ['half.txt']);
+    assert.ok(body.includes(branch) && body.includes(commit), body);
+    assert.match(body, /half\.txt \(\+1 -0\)/);
+    assert.match(body, /Adds a file\.|The key is missing\./);
+  });
+}
+
+test('a runner that was cut off at every attempt still keeps the files', (t) => {
+  const s = setup(t, [], { maxAttempts: 1 });
+  const { task, tree } = cutOff(s);
+  writeFileSync(join(tree, 'half.txt'), 'hi\n');
+  const { body } = park(s, task);
+  assert.match(body, /half\.txt/);
+  assert.deepEqual(branchOf(s, task).files, ['half.txt']);
+});
+
+// A git that was ended in the middle leaves such a lock. Then no commit is possible, or not even a check.
+for (const [name, write, lock, title, shown] of [
+  ['is clean', { 'half.txt': 'hi\n' }, 'refs/heads/task/ID.lock', /^Parked: Odd title$/, true],
+  ['holds a secret', { 'half.txt': `${KEY}\n`, 'new.txt': 'hi\n' }, 'refs/heads/task/ID.lock', /looks like a secret/, false],
+  ['could not be checked', { 'half.txt': `${KEY}\n` }, 'worktrees/ID/index.lock', /could not be checked for secrets/, false],
+]) {
+  test(`work that can not be committed and ${name} stays in its folder, and the report says where`, (t) => {
+    const s = setup(t, [{ write, out: { structured_output: { state: 'parked', title: 'Odd title', publicText: 'Odd text.', workNotes: '' } } }]);
+    const { task, tree } = cutOff(s);
+    writeFileSync(join(s.dir, 'repo', '.git', lock.replace('ID', task)), '');
+    assert.equal(s.run().status, 0);
+    const [{ outcome, subject, body }] = s.reports();
+    assert.equal(outcome, 'parked');
+    assert.match(subject, title);
+    assert.ok(body.includes(tree) && existsSync(join(tree, 'half.txt')), body);
+    if (shown) assert.match(body, /Odd text\.[\s\S]*\.lock/);
+    else assert.doesNotMatch(`${subject}\n${body}`, /Odd|half\.txt|new\.txt|ghp_|\.lock/);
+  });
+}
+
+test('work on its branch is reported as kept when only its folder can not be deleted', (t) => {
+  const s = setup(t, [{ out: limit() }]);
+  const { task, tree } = cutOff(s);
+  mkdirSync(join(tree, 'fixed'));
+  writeFileSync(join(tree, 'fixed', 'half.txt'), 'hi\n');
+  chmodSync(join(tree, 'fixed'), 0o555);
+  s.run();
+  chmodSync(join(`${tree}.old`, 'fixed'), 0o755);
+  const [{ body }] = s.reports();
+  assert.ok(body.includes(branchOf(s, task).commit), body);
+  assert.match(body, /half\.txt \(\+1 -0\)[\s\S]*could not be deleted.*\.old$/m);
+});
+
+test('work that stops in the middle of a merge keeps what main brought and lists only its own files', (t) => {
+  const s = setup(t, [{ write: { 'README.md': 'both\n', 'mine.txt': 'hi\n' }, out: limit() }]);
+  const { task, tree } = cutOff(s);
+  writeFileSync(join(tree, 'README.md'), 'task\n');
+  s.git(tree, 'commit', '-qam', 'earlier');
+  const origin = join(s.dir, 'origin');
+  writeFileSync(join(origin, 'README.md'), 'main\n');
+  writeFileSync(join(origin, 'main.bin'), 'x'.repeat(1024 * 1024 + 1));
+  s.git(origin, 'add', '-A');
+  s.git(origin, 'commit', '-qm', 'newer');
+  s.git(tree, 'fetch', '-q', 'origin');
+  spawnSync('git', [...id, 'merge', '-q', 'origin/main'], { cwd: tree });
+  const { body } = park(s, task);
+  assert.deepEqual(branchOf(s, task).files, ['README.md', 'mine.txt']);
+  assert.equal(s.git(join(s.dir, 'repo'), 'merge-base', 'origin/main', `task/${task}`), s.git(origin, 'rev-parse', 'main'));
+  assert.doesNotMatch(body, /main\.bin/);
+});
+
+const follow = (s, line) => post(s, 'lead', 'task', 'Finish it', `Please finish it.\n\n${line}\n`);
+
+test('a follow-up task begins from the branch it names and goes through the checks', (t) => {
+  const s = setup(t, [{ write: { 'half.txt': 'hi\n' }, out: limit() }, { out: done() }, { write: { 'new.txt': 'hi\n' }, out: done() }]);
+  const { task } = park(s);
+  const { name, commit } = branchOf(s, task);
+  const line = s.reports()[0].body.match(/^Continue-from: .*$/m)[0];
+  assert.equal(line, `Continue-from: ${name}`);
+  const next = follow(s, line);
+  assert.equal(s.run().status, 0);
+  const [, first, second] = s.calls();
+  // Outside the tags of the message, so it comes from the program and not from the text of the task.
+  const own = first.prompt.replace(/<message-[\s\S]*<\/message-\w+>/, '');
+  assert.ok(own.includes(name) && own.includes(commit), own);
+  assert.match(own, /never checked or reviewed/);
+  assert.match(second.prompt, /test -f new\.txt: exit 1/, 'the checks are not skipped');
+  assert.ok(second.prompt.includes(commit));
+  assert.equal(s.reports().at(-1).outcome, 'built');
+  assert.equal(JSON.parse(readFileSync(join(s.dir, 'outbox', `${next}.json`), 'utf8')).branch, `task/${next}`);
+  assert.equal(branchOf(s, task).commit, commit, 'the old branch stays as it is');
+});
+
+const GONE = 'task/20260101T000000000Z-0123abcd';
+for (const [name, line, reason] of [
+  ['another branch', 'Continue-from: main', /"main" is not the branch of a task/],
+  ['a name that leads elsewhere', `Continue-from: ${GONE}/../../main`, /is not the branch of a task/],
+  ['no name', 'Continue-from:', /is not the branch of a task/],
+  ['two branches', `Continue-from: ${GONE}\nContinue-from: ${GONE.replace('0123', '4567')}`, /more than one branch/],
+  ['a branch that is gone', `continue-from: ${GONE}`, /no local branch task\/20260101T000000000Z-0123abcd/],
+]) {
+  test(`a task that continues from ${name} is refused without a call`, (t) => {
+    const s = setup(t, []);
+    follow(s, line);
+    assert.equal(s.run().status, 0);
+    const [{ outcome, body }] = s.reports();
+    assert.equal(outcome, 'parked');
+    assert.match(body, reason);
+    assert.equal(s.calls().length, 0);
+    assert.equal(s.relay().costUsd, 0);
+  });
+}
