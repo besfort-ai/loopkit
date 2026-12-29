@@ -25,7 +25,7 @@ The builder hands over two texts in fields of their own, besides the title:
 | `publicText` | For somebody who reads the code: what changed and why, what a reader has to know such as a change that breaks something, and one or two lines on the tests. At most 1,500 characters. | The commit, the pull request, the outbox note and the report |
 | `workNotes` | What didn't run and why, what is left, patches for somebody else, anything about the machine. | The outbox note and the report, never anything public |
 
-The note in the outbox has the fields `title`, `publicText` and `workNotes`. The report in the mailbox is the public text, followed by the work notes under the line `Work notes:`. Work notes longer than 15,000 characters are cut. The report of a task that is parked after its last attempt was refused begins with the reason. The refused text follows, with its public text cut at the limit, or is left out when it holds something that looks like a secret. When the last attempt failed without an answer, such as a run that took too long, the report holds only that reason.
+The note in the outbox has the fields `title`, `publicText` and `workNotes`. The report in the mailbox is the public text, followed by the work notes under the line `Work notes:`. Work notes longer than 15,000 characters are cut. The report of a task that is parked after its last attempt was refused begins with the reason. The refused text follows, with its public text cut at the limit, or is left out when it holds something that looks like a secret. When the last attempt failed without an answer, such as a run that took too long, there is only that reason. What is there of the work follows, see [below](#unfinished-work).
 
 `loop-review` gets title and public text as what becomes public, and the work notes apart from them. It refuses when the public text holds work notes or leaves out something a reader has to know.
 
@@ -59,7 +59,7 @@ A note from an older version has only a `summary`. It is not published: `loop-pu
 }
 ```
 
-- A task ends as done or as parked. It is parked after `maxAttempts`, at `maxTaskUsd`, or when the agent needs something only you have.
+- A task ends as done or as parked. It is parked after `maxAttempts`, at `maxTaskUsd`, or when the agent needs something only you have. Its work is kept, see [below](#unfinished-work).
 - Before a task starts, all branches are fetched, and those deleted at the origin go. So a task can begin from `origin/<branch>` without network or sign-in. Its worktree still begins at the newest `main`. If only the other branches can't be fetched, the log says so once and the task goes on.
 - The costs are the estimates Claude Code reports, not your bill.
 - A usage limit or an outage isn't an attempt. The runner waits and tries again.
@@ -69,6 +69,43 @@ A note from an older version has only a `summary`. It is not published: `loop-pu
   - from the second attempt on, for example after a failed check.
   - from the first attempt on for a task that follows another task in the same thread, such as a fix after a review or an update to `main`.
   - from the first attempt on when `escalatePattern` matches the subject or body of the current message or of any earlier task in the thread. Only messages that may give instructions count. Results, and anything from an agent that may not hand out tasks, never choose the model.
+
+## Unfinished work
+
+When a task is parked at `maxTaskUsd`, after `maxAttempts` or by the agent itself, `loop-run` commits the work to the local branch of the task, `task/<id>`, in `repo`. Nothing is pushed or handed over, and Claude isn't called again. The report says:
+
+- the branch and its commit, and the files with added and removed lines compared to `main`: at most 40, then the number of the others. Without a change it says so.
+- the last text of the agent, if there is one. At the money limit also why the attempt before was refused.
+- what was left out and is gone: files that git ignores, new files over 1 MB, new files beyond 20 MB together, and what git can't take as a file.
+
+When the change looks like it holds a secret, the report says only that, without file names and without any text of the agent. The files with it are left out and the rest is kept. If the rest still looks like it holds one, or a merge isn't finished, nothing is committed. One case keeps less: the agent reports the work as finished and the checks pass, but the change or a text of the agent looks like it holds a secret. Then all new files are gone, also harmless ones, and changes to files git knows are kept only if none of them looks like it holds a secret. The report has just the title.
+
+If git can't commit, the folder of the task stays in `work` and the report names it. When a secret was found before that, or git failed before the check was over, the report says only that, and the folder may hold a secret. If the work is on its branch and only the folder can't be deleted, the report says so and names the folder.
+
+The outcome is `parked` in every case.
+
+### Go on from it
+
+Put this line into the text of a new task, at the start of a line and with the name from the report:
+
+```text
+Continue-from: task/20260101T000000000Z-0123abcd
+```
+
+The new task still gets its own branch, which begins at the newest `main`. The agent is told where the unfinished work is and that it was never checked or reviewed, and brings in what it can use. All checks and the review follow as for any other change.
+
+The task is parked without a call to Claude when the name isn't `task/` and the id of a task, when the lines name more than one branch, or when the branch isn't in `repo`. A new task in the same thread needs no such line, because it goes on with the same branch.
+
+### Remove old branches
+
+`loop-run` never deletes a branch, so every task leaves one in `repo` until you remove it. List them with the date of the last commit, and delete those you no longer need, as the OS user of `loop-run`:
+
+```sh
+git -C /srv/app/repo for-each-ref --sort=committerdate --format='%(committerdate:short) %(refname:short) %(subject)' refs/heads/task/
+git -C /srv/app/repo branch -D task/20260101T000000000Z-0123abcd
+```
+
+Unfinished work has the subject `Unfinished work`. Keep the branch of a task whose pull request is still open, because a fix goes on from it. A file that was left out for a secret is on no branch, but git can hold its content in `repo` until it cleans up. `git -C /srv/app/repo gc --prune=now` removes it at once. Run that only while `loop-run` is stopped.
 
 ## Commands that use the network
 

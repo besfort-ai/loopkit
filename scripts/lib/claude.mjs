@@ -1,10 +1,10 @@
 // Runs Claude Code headless and sorts its result.
 import { cleanEnv, run, tail } from './proc.mjs';
 
-// One headless run. Returns { kind, costUsd, reason?, answer? } with kind
+// One headless run. Returns { kind, costUsd, reason?, answer?, text? } with kind
 //   answer       the model answered in the shape of the schema
 //   failed       it ran, but without a usable answer
-//   over-budget  the money limit ended it
+//   over-budget  the money limit ended it. "text" is the last text of the model, if there is one
 //   unavailable  usage limit, outage or sign-in: says nothing about the task, so try again later
 export async function askClaude(config, { cwd, prompt, budget, schema, minutes, model, effort, args: extra }) {
   const chosenEffort = effort ?? config.effort;
@@ -34,7 +34,7 @@ export async function askClaude(config, { cwd, prompt, budget, schema, minutes, 
   if (res.timedOut) return { kind: 'failed', costUsd, reason: `no result after ${minutes} minutes` };
   if (!data) return { kind: 'failed', costUsd, reason: tail(res.stderr || res.stdout || `exit ${res.code}`) };
   if (data.is_error && data.terminal_reason === 'api_error') return { kind: 'unavailable', costUsd, reason: tail(String(data.result)) };
-  if (data.subtype === 'error_max_budget_usd') return { kind: 'over-budget', costUsd, reason: 'the money limit for this task is used up' };
+  if (data.subtype === 'error_max_budget_usd') return { kind: 'over-budget', costUsd, reason: 'the money limit for this task is used up', text: typeof data.result === 'string' ? data.result.trim() : '' };
   const answer = data.structured_output;
   if (data.is_error || !answer) return { kind: 'failed', costUsd, reason: tail(String(data.result ?? data.subtype)) };
   return { kind: 'answer', costUsd, answer };
