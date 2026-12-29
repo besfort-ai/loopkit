@@ -18,6 +18,11 @@ const DEFAULTS = {
   ...OUTBOX_DEFAULTS,
   claude: 'claude',
   model: 'opus',
+  effort: '',
+  smallModel: '',
+  smallEffort: '',
+  smallDiffLines: 150,
+  escalatePaths: [],
   rules: [],
   maxReviewUsd: 2,
   reviewMinutes: 30,
@@ -72,6 +77,16 @@ function asText(answer) {
   return [answer.summary, ...answer.findings.map(line)].join('\n');
 }
 
+const plainPath = (file) => `/${file.replace(/\/$/, '')}/`.normalize('NFKC').toLowerCase();
+
+function chooseReviewModel(config, sha, start, lines) {
+  if (!config.smallModel || lines > config.smallDiffLines) return { model: config.model, effort: config.effort };
+  const changed = mustGit(config.repo, [...DIFF, '--name-only', '--no-renames', '-z', start, sha, '--']).split('\0').filter(Boolean);
+  const sensitive = [...config.protectedPaths, ...config.escalatePaths];
+  const needsFull = changed.some((file) => sensitive.some((part) => plainPath(file).includes(plainPath(part))));
+  return needsFull ? { model: config.model, effort: config.effort } : { model: config.smallModel, effort: config.smallEffort || config.effort };
+}
+
 async function review(config, note, bundle) {
   const sha = unpack(config, note, bundle);
   const main = mustGit(config.repo, ['rev-parse', '--verify', baseRef(config)]);
@@ -95,12 +110,15 @@ async function review(config, note, bundle) {
   mustGit(config.repo, ['worktree', 'prune']);
   mustGit(config.repo, ['worktree', 'add', '--quiet', '--detach', tree, sha]);
   try {
+    const { model, effort } = chooseReviewModel(config, sha, start, lines);
     const result = await askClaude(config, {
       cwd: tree,
       prompt: buildPrompt(config, note, diff),
       budget: config.maxReviewUsd,
       schema: VERDICT_SCHEMA,
       minutes: config.reviewMinutes,
+      model,
+      effort,
       // Read only, and without the instructions and settings of the branch under review.
       args: ['--restricted', '--safe-mode', '--permission-mode', 'dontAsk', '--tools', 'Read,Grep,Glob'],
     });

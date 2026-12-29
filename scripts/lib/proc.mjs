@@ -16,7 +16,7 @@ export function loadConfig(path, { defaults, required, paths }) {
   const config = { ...defaults, ...JSON.parse(readFileSync(path, 'utf8')) };
   const missing = required.filter((key) => !config[key]);
   if (missing.length) throw new Error(`${path} lacks ${missing.join(', ')}`);
-  for (const key of paths) config[key] = resolve(dirname(path), config[key]);
+  for (const key of paths) if (config[key]) config[key] = resolve(dirname(path), config[key]);
   return config;
 }
 

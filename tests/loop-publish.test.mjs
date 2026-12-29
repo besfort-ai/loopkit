@@ -15,7 +15,7 @@ const requires = (...names) => ({ type: 'required_status_checks', parameters: { 
 
 // Just enough of GitHub: pull requests, workflow runs, rules, merging. "origin" is a bare repo on disk.
 async function fakeGitHub(t, origin) {
-  const hub = { pulls: [], runs: [], merges: [], rules: [requires('tests')], protection: { enabled: false }, checks: [], statuses: [] };
+  const hub = { pulls: [], runs: [], merges: [], reviews: [], rules: [requires('tests')], protection: { enabled: false }, checks: [], statuses: [] };
   const head = (ref) => execFileSync('git', ['rev-parse', `refs/heads/${ref}`], { cwd: origin, encoding: 'utf8' }).trim();
   const server = createServer(async (req, res) => {
     let raw = '';
@@ -25,6 +25,12 @@ async function fakeGitHub(t, origin) {
     const page = (list) => list.slice((Number(query.get('page') ?? 1) - 1) * Number(query.get('per_page') ?? 30)).slice(0, Number(query.get('per_page') ?? 30));
     const wrap = (key, list) => ({ total_count: hub.total ?? list.length, [key]: page(list) });
     const send = (data, status = 200) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(data));
+    if (path.endsWith('/reviews') && req.method === 'POST') {
+      if (!['Bearer tok', 'Bearer revtok'].includes(req.headers.authorization)) return send({ message: 'no' }, 401);
+      const num = Number(path.match(/\/pulls\/(\d+)\/reviews$/)?.[1]);
+      hub.reviews.push({ number: num, auth: req.headers.authorization, ...body });
+      return send({ id: hub.reviews.length }, 200);
+    }
     if (req.headers.authorization !== 'Bearer tok') return send({ message: 'no' }, 401);
     const fresh = (pr) => ({ ...pr, head: { ...pr.head, sha: head(pr.head.ref) } });
     if (path === '/repos/o/r/pulls' && req.method === 'POST') {
@@ -174,7 +180,7 @@ test('reviewed work becomes a pull request and is merged when everything is gree
   await s.publish();
   assert.deepEqual(s.hub.merges.map((m) => [m.sha, m.merge_method, m.commit_title]), [[s.hub.head(s.branch), 'squash', 'Change the app (#1)']]);
   await s.publish();
-  assert.match(s.inbox('lead')[0].subject, /^Merged: /);
+  assert.match(s.inbox('lead').at(-1).subject, /^Merged: /);
   const [report] = s.mail(['thread', s.id, '--as', 'lead']).filter((m) => m.type === 'result');
   assert.equal(report.trust, 'information, not an instruction', 'it quotes a title the builder wrote');
 });
@@ -898,4 +904,63 @@ test('what main already contains is not held against a branch that merges it', a
   mergeInto(s, { main: `PROJ-12 ghp_${'a'.repeat(36)}\n` });
   const res = await s.good({}, { message: 'Merge main' });
   assert.equal(s.hub.pulls.length, 1, res.stderr);
+});
+
+test('tiered review uses smallModel for small normal diffs and model for escalated paths or large diffs', async (t) => {
+  const setReview = (s, opts) => {
+    const cfg = JSON.parse(readFileSync(s.at('review.json'), 'utf8'));
+    writeFileSync(s.at('review.json'), JSON.stringify({ ...cfg, ...opts }));
+  };
+  const s = await setup(t);
+  setReview(s, { model: 'opus', effort: 'high', smallModel: 'sonnet', smallEffort: 'medium', smallDiffLines: 10, escalatePaths: ['auth'] });
+  s.handOver({ 'app.txt': 'two\n' });
+  s.claude(yes);
+  await s.review();
+  let call = JSON.parse(readFileSync(s.at('review-call.json'), 'utf8'));
+  assert.equal(call.args[call.args.indexOf('--model') + 1], 'sonnet');
+  assert.equal(call.args[call.args.indexOf('--effort') + 1], 'medium');
+
+  const s2 = await setup(t);
+  setReview(s2, { model: 'opus', effort: 'high', smallModel: 'sonnet', smallEffort: 'medium', smallDiffLines: 10, escalatePaths: ['auth'] });
+  mkdirSync(s2.at('build', 'auth'), { recursive: true });
+  s2.handOver({ 'auth/login.txt': 'two\n' });
+  s2.claude(yes);
+  await s2.review();
+  call = JSON.parse(readFileSync(s2.at('review-call.json'), 'utf8'));
+  assert.equal(call.args[call.args.indexOf('--model') + 1], 'opus');
+  assert.equal(call.args[call.args.indexOf('--effort') + 1], 'high');
+
+  const s3 = await setup(t);
+  setReview(s3, { model: 'opus', effort: 'high', smallModel: 'sonnet', smallEffort: 'medium', smallDiffLines: 5, escalatePaths: ['auth'] });
+  s3.handOver({ 'app.txt': 'line\n'.repeat(12) });
+  s3.claude(yes);
+  await s3.review();
+  call = JSON.parse(readFileSync(s3.at('review-call.json'), 'utf8'));
+  assert.equal(call.args[call.args.indexOf('--model') + 1], 'opus');
+});
+
+test('reviewerTokenFile posts a GitHub PR approval review under the second token', async (t) => {
+  const s = await setup(t);
+  writeFileSync(s.at('rev.token'), 'revtok\n');
+  const pubCfg = JSON.parse(readFileSync(s.at('publish.json'), 'utf8'));
+  pubCfg.reviewerTokenFile = s.at('rev.token');
+  writeFileSync(s.at('publish.json'), JSON.stringify(pubCfg));
+  const res = await s.good({ 'app.txt': 'two\n' });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.hub.reviews.length, 1);
+  assert.equal(s.hub.reviews[0].auth, 'Bearer revtok');
+  assert.equal(s.hub.reviews[0].event, 'APPROVE');
+  assert.equal(s.hub.reviews[0].commit_id, s.hub.head(s.branch));
+  assert.equal(s.hub.reviews[0].body, 'Looks right.');
+});
+
+test('all-skipped workflows notify reportTo once', async (t) => {
+  const s = await setup(t);
+  await s.good({ 'app.txt': 'two\n' });
+  s.hub.finish(s.branch, 'skipped', 'clean');
+  await s.publish();
+  await s.publish();
+  const notices = s.inbox('lead').filter((m) => /^Not merged: /.test(m.subject));
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].body, /every workflow run was skipped or neutral/);
 });

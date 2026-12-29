@@ -37,14 +37,19 @@ lead ──task──▶ mailbox ──▶ loop-run ──bundle──▶ loop-r
 - The costs are the estimates Claude Code reports, not your bill.
 - A usage limit or an outage isn't an attempt. The runner waits and tries again.
 - `forbidden` holds patterns that must not become public, such as ticket numbers. Keep this file out of the public repository.
+- Optional model routing: set `effort` (`low`, `medium`, `high`), `escalateModel` (for example `"opus"`), `escalateEffort`, and `escalatePattern` (regex matched against task subject and body). Normal tasks start on `model` (default `"sonnet"`) and automatically escalate to `escalateModel` on retry or when the task matches `escalatePattern`.
 
 ## loop-review
 
 Needs `outbox`, `verdicts` (a folder only the reviewer can write to), `repo` (its own clone) and `work`. It reads every finished change before anything becomes public and writes a verdict for exactly these commits, this title and this summary. Add your own points to look for in `rules`.
 
+Optional tiered review routing: set `smallModel` (for example `"sonnet"`), `smallEffort`, `smallDiffLines` (default `150`), and `escalatePaths` (path names that always use `model`, such as `"auth"` or `"migrations"`). Small diffs that touch no protected or escalated path run on `smallModel`; larger or sensitive diffs stay on `model` (default `"opus"`).
+
 ## loop-publish
 
 Needs `agent`, `builder`, `reportTo`, `mail`, `outbox`, `verdicts`, `repo` (its own bare clone, with the name and address for commits set in it), `state`, `slug` and `tokenFile`.
+
+Optional `reviewerTokenFile`: path to a separate GitHub token (for example a second GitHub App) used to post the `loop-review` approval as a GitHub pull request review on the reviewed commit.
 
 It refuses a change that touches `protectedPaths` (names that count in every folder), removes tests, adds links or submodules, or holds a secret or a `forbidden` pattern. Then nothing is pushed and the lead gets a message. A change the reviewer refused goes back to the builder, also without a push.
 

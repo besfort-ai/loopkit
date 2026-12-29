@@ -16,7 +16,7 @@ import { github } from './lib/github.mjs';
 import { OUTBOX_DEFAULTS, collect, fetchBase, inspect, isOutdated, meetingPoint, readRegular, unpack } from './lib/outbox.mjs';
 import { git, loadConfig, mail, mustGit, oneLine, sleep, tail } from './lib/proc.mjs';
 
-const DEFAULTS = { ...OUTBOX_DEFAULTS, requiredChecks: [], pollSeconds: 60 };
+const DEFAULTS = { ...OUTBOX_DEFAULTS, requiredChecks: [], reviewerTokenFile: '', pollSeconds: 60 };
 const REQUIRED = ['agent', 'builder', 'reportTo', 'mail', 'outbox', 'verdicts', 'repo', 'state', 'slug', 'tokenFile'];
 const MAX_VERDICT = 256 * 1024;
 
@@ -26,13 +26,9 @@ function tell(config, to, type, re, subject, body) {
     return send(to, type, subject, body);
   } catch (err) {
     // The mailbox refused it: the thread is full, because the two sides go in circles, or the text quotes
-    // a key. The lead has to look at it.
+    // a key. Never re-send the refused body in the fallback.
     const why = oneLine(err.message);
-    try {
-      return send(config.reportTo, 'result', `Stuck: ${subject}`, `${why}\n\n${body}`);
-    } catch {
-      return send(config.reportTo, 'result', 'A change needs a look', `The mailbox refused the full text: ${why}`);
-    }
+    return send(config.reportTo, 'result', 'A change needs a look', `The mailbox refused the full text: ${why}`);
   }
 }
 
@@ -100,6 +96,10 @@ async function publish(config, gh, file) {
     mustGit(config.repo, ['push', '--quiet', config.remote ?? `https://github.com/${config.slug}.git`, `${sha}:refs/heads/${note.branch}`], gh.gitEnv());
     mustGit(config.repo, ['update-ref', publishedRef(note), sha]);
     const { number } = open ?? (await gh.rest('POST', '/pulls', { ...text, head: note.branch, base: config.base }));
+    if (config.reviewerTokenFile) {
+      const reviewer = github(config, config.reviewerTokenFile);
+      await reviewer.rest('POST', `/pulls/${number}/reviews`, { commit_id: sha, event: 'APPROVE', body: String(verdict.text || 'Approved by automated review.') });
+    }
     save(config, { number, thread: note.thread, id: note.id, ...text, sha, start: verdict.start, main: verdict.main });
     return `pull request ${number}`;
   } finally {
@@ -189,6 +189,13 @@ async function follow(config, gh, pr) {
     sentBack();
     return '';
   }
+  if (runs.length > 0 && runs.every((run) => run.status === 'completed' && ['skipped', 'neutral'].includes(run.conclusion))) {
+    if (pr.told !== 'all-skipped') {
+      tell(config, config.reportTo, 'result', pr.id, `Not merged: ${pr.title}`, `${now.html_url} waits because every workflow run was skipped or neutral.`);
+      save(config, { ...pr, told: 'all-skipped' });
+    }
+    return `pull request ${pr.number}: all workflows skipped`;
+  }
   // The rules of the repository decide too. This and the names below make sure that a missing rule doesn't mean no tests.
   const green = runs.some((run) => run.conclusion === 'success') && runs.every((run) => run.status === 'completed' && ['success', 'skipped', 'neutral'].includes(run.conclusion));
   if (!green || now.mergeable_state !== 'clean') return `pull request ${pr.number} (${now.mergeable_state})`;
@@ -246,7 +253,7 @@ async function pass(config, gh) {
 async function main() {
   const { values } = parseArgs({ options: { config: { type: 'string' }, once: { type: 'boolean' } } });
   if (!values.config) throw new Error('usage: loop-publish --config loop.publish.json [--once]');
-  const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['mail', 'outbox', 'verdicts', 'repo', 'state', 'tokenFile'] });
+  const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['mail', 'outbox', 'verdicts', 'repo', 'state', 'tokenFile', 'reviewerTokenFile'] });
   const names = config.requiredChecks;
   if (!Array.isArray(names) || !names.every((name) => typeof name === 'string' && name.trim())) {
     throw new Error(`requiredChecks in ${values.config} has to be a list of names, for example ["test"]`);

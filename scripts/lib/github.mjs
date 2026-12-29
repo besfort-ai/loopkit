@@ -5,9 +5,9 @@ const API = 'https://api.github.com';
 const PER_PAGE = 100;
 const MAX_PAGES = 50;
 
-export function github(config) {
+export function github(config, tokenFile = config.tokenFile) {
   // Read each time, so a renewed token works without a restart.
-  const token = () => readFileSync(config.tokenFile, 'utf8').trim();
+  const token = () => readFileSync(tokenFile, 'utf8').trim();
   const gh = {
     async rest(method, path, body) {
       const res = await fetch(`${config.api ?? API}/repos/${config.slug}${path}`, {

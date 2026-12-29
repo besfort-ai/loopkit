@@ -452,3 +452,49 @@ test('a runner that is killed while it deletes a finished folder does not hand o
   assert.equal(s.relay().done, 1);
   assert.deepEqual(readdirSync(join(s.dir, 'work')), []);
 });
+
+test('effort and escalateModel start on default model and escalate on retry', (t) => {
+  const s = setup(t, [
+    { write: { 'bad.txt': 'fail\n' }, out: done('First try') },
+    { write: { 'bad.txt': 'ok\n' }, out: done('Second try') },
+  ], {
+    model: 'sonnet',
+    effort: 'medium',
+    escalateModel: 'opus',
+    escalateEffort: 'high',
+    checks: ['node -e "process.exit(require(\'fs\').readFileSync(\'bad.txt\',\'utf8\').trim() === \'ok\' ? 0 : 1)"'],
+  });
+  s.send();
+  assert.equal(s.run().status, 0);
+  assert.equal(s.run().status, 0);
+  const calls = s.calls();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].args[calls[0].args.indexOf('--model') + 1], 'sonnet');
+  assert.equal(calls[0].args[calls[0].args.indexOf('--effort') + 1], 'medium');
+  assert.equal(calls[1].args[calls[1].args.indexOf('--model') + 1], 'opus');
+  assert.equal(calls[1].args[calls[1].args.indexOf('--effort') + 1], 'high');
+});
+
+test('escalatePattern starts on escalateModel on the first attempt', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'ok\n' }, out: done('Protected change') }], {
+    model: 'sonnet',
+    effort: 'medium',
+    escalateModel: 'opus',
+    escalateEffort: 'high',
+    escalatePattern: '\\[protected\\]',
+  });
+  s.mail(['send', '--as', 'lead', '--to', 'relay', '--type', 'task', '--subject', '[protected] Auth change'], 'Tighten passkey origin.');
+  assert.equal(s.run().status, 0);
+  const calls = s.calls();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].args[calls[0].args.indexOf('--model') + 1], 'opus');
+  assert.equal(calls[0].args[calls[0].args.indexOf('--effort') + 1], 'high');
+});
+
+test('a secret in a file or title is never committed to the task branch', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'ok\n', 'leak.txt': `ghp_${'a'.repeat(36)}\n` }, out: done('Add config') }]);
+  const { id } = s.send();
+  assert.equal(s.run().status, 0);
+  assert.equal(s.git(join(s.dir, 'repo'), 'rev-list', '--count', `origin/main..task/${id}`), '0');
+  assert.match(s.reports()[0].subject, /secret/);
+});
