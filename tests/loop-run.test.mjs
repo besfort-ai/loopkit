@@ -74,19 +74,22 @@ function setup(t, plan, extra = {}) {
   mail(['init', '--agents', 'lead,relay,app,github', '--task-from', 'lead,github']);
   const send = (type = 'task', from = 'lead', more = []) =>
     mail(['send', '--as', from, '--to', 'relay', '--type', type, '--subject', 'Add new.txt', ...more], 'Please add it.');
-  const command = [join(scripts, 'loop-run.mjs'), '--config', join(dir, 'run.json'), '--once'];
+  const commandFor = (config) => [join(scripts, 'loop-run.mjs'), '--config', join(dir, config), '--once'];
+  const command = commandFor('run.json');
   const env = { PATH: process.env.PATH, HOME: dir, SOME_PRIVATE_THING: 'x' };
   const run = (path = env.PATH) => spawnSync(process.execPath, command, { encoding: 'utf8', env: { ...env, PATH: path } });
   // The same without waiting for the end.
-  const start = (flags = [], path = env.PATH) => {
-    const child = spawn(process.execPath, [...flags, ...command], { env: { ...env, PATH: path }, stdio: ['ignore', 'ignore', 'pipe'] });
+  const start = (flags = [], path = env.PATH, config = 'run.json') => {
+    const child = spawn(process.execPath, [...flags, ...commandFor(config)], { env: { ...env, PATH: path }, stdio: ['ignore', 'pipe', 'pipe'] });
     started.push(child.pid);
     let stderr = '';
+    let stdout = '';
+    child.stdout.on('data', (chunk) => (stdout += chunk));
     child.stderr.on('data', (chunk) => (stderr += chunk));
     let over = false;
     const ended = new Promise((resolve) => child.on('close', (code, signal) => {
       over = true;
-      resolve({ code, signal, stderr });
+      resolve({ code, signal, stdout, stderr });
     }));
     return { pid: child.pid, kill: (signal) => child.kill(signal), ended, log: () => stderr, over: () => over };
   };
@@ -1644,4 +1647,255 @@ test('keep commits: a merge that changes no file is kept too', (t) => {
   assert.equal(res.status, 0, res.stderr);
   assert.equal(s.reports()[0].outcome, 'built');
   assert.equal(s.git(join(s.dir, 'repo'), 'rev-parse', `task/${task}^2`), s.git(join(s.dir, 'origin'), 'rev-parse', 'second'));
+});
+
+const fakeClock = ['--import', fileURLToPath(new URL('./fake-clock.mjs', import.meta.url))];
+const KEEP = { keepBranchesDays: 10 };
+
+// Runs the runner once, so many days from now, and returns its log.
+async function later(s, days, config = 'run.json', flags = []) {
+  writeFileSync(join(s.dir, 'days'), String(days));
+  const res = await s.start([...fakeClock, ...flags], undefined, config).ended;
+  assert.equal(res.code, 0, res.stderr);
+  return res.stdout;
+}
+
+const repo = (s, ...args) => s.git(join(s.dir, 'repo'), ...args);
+const branches = (s) => repo(s, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/').split('\n').filter((name) => name !== 'main');
+const sendAs = (s, from, to, type, more, body = 'Please.') => s.mail(['send', '--as', from, '--to', to, '--type', type, '--subject', 'Work', ...more], body).id;
+const result = (s, task, outcome, from = 'github') => sendAs(s, from, 'lead', 'result', ['--re', task, '--outcome', outcome]);
+const settle = (s, task, state, agent = 'relay') => {
+  s.mail(['claim', task, '--as', agent]);
+  s.mail(['finish', task, '--as', agent, '--state', state]);
+};
+
+// A branch with a commit of its own, made so many days from now.
+function branch(s, name, days = 0) {
+  const date = new Date(Date.now() + days * DAY).toISOString();
+  const env = { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date };
+  const commit = execFileSync('git', [...id, 'commit-tree', '-p', 'origin/main', '-m', `Work of ${name}`, 'origin/main^{tree}'], { cwd: join(s.dir, 'repo'), env, encoding: 'utf8' }).trim();
+  repo(s, 'branch', '--no-track', name, commit);
+  return commit;
+}
+
+// A task that was worked on: its branch, how it ended and what the results of its thread said.
+function old(s, { state = 'done', outcomes = state === 'done' ? ['built', 'merged'] : ['parked'], days = 0, to = 'relay' } = {}) {
+  const task = sendAs(s, 'lead', to, 'task', []);
+  settle(s, task, state, to);
+  for (const outcome of outcomes) result(s, task, outcome, ['built', 'parked'].includes(outcome) ? to : 'github');
+  const name = `task/${task}`;
+  return { task, name, commit: branch(s, name, days) };
+}
+
+for (const value of [0, -1, 1.5, '7', null]) {
+  test(`keepBranchesDays ${JSON.stringify(value)} stops the start`, (t) => {
+    const s = setup(t, [], { keepBranchesDays: value });
+    const res = s.run();
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /keepBranchesDays/);
+  });
+}
+
+test('without keepBranchesDays no branch is deleted', async (t) => {
+  const s = setup(t, []);
+  const { name } = old(s);
+  await later(s, 1000);
+  assert.deepEqual(branches(s), [name]);
+});
+
+test('an old branch of a finished task goes and the log names its commit, and nothing else goes', async (t) => {
+  const s = setup(t, [], KEEP);
+  const gone = old(s);
+  const closed = old(s, { outcomes: ['built', 'closed'] });
+  const unchanged = old(s, { outcomes: ['unchanged'] });
+  const young = old(s, { days: 5 });
+  repo(s, 'branch', 'feature', gone.commit);
+  repo(s, 'branch', 'task/by-hand', gone.commit);
+  repo(s, 'push', '-q', 'origin', gone.name);
+  const log = await later(s, 11);
+  assert.deepEqual(branches(s), ['feature', 'task/by-hand', young.name].sort());
+  for (const { name, commit } of [gone, closed, unchanged]) assert.ok(log.includes(`${name}, it was at ${commit}`), log);
+  assert.equal(s.git(join(s.dir, 'origin'), 'rev-parse', gone.name), gone.commit, 'never at the origin');
+  repo(s, 'branch', gone.name, gone.commit);
+});
+
+test('old branches are looked for once a day', async (t) => {
+  const s = setup(t, [], KEEP);
+  await later(s, 11);
+  const { name } = old(s);
+  await later(s, 11.9);
+  assert.deepEqual(branches(s), [name]);
+  await later(s, 12.1);
+  assert.deepEqual(branches(s), []);
+});
+
+test('a branch stays as long as its change is not merged or closed, or a fix waits', async (t) => {
+  const s = setup(t, [{ out: down }], KEEP);
+  const open = old(s, { outcomes: ['built'] });
+  const again = old(s, { outcomes: ['built', 'merged', 'built'] });
+  const look = old(s, { outcomes: ['built', 'needs-person'] });
+  const own = old(s, { outcomes: ['built'] });
+  result(s, own.task, 'merged', 'relay');
+  const silent = old(s, { outcomes: [] });
+  const byHand = old(s, { outcomes: ['unchanged'] });
+  repo(s, 'push', '-q', 'origin', byHand.name);
+  const unknown = 'task/20260101T000000000Z-0123abcd';
+  branch(s, unknown);
+  const fix = old(s);
+  s.mail(['claim', sendAs(s, 'github', 'app', 'task', ['--re', fix.task]), '--as', 'app']);
+  await later(s, 1000);
+  assert.deepEqual(branches(s), [open, again, look, own, silent, byHand, fix].map((b) => b.name).concat(unknown).sort());
+});
+
+// The result doesn't say which version it is about, so a newer one can have a pull request of its own.
+test('after more than one version a merged or closed result counts only once the branch is gone at the origin', async (t) => {
+  const s = setup(t, [], KEEP);
+  const closed = old(s, { outcomes: ['built', 'built', 'closed'] });
+  const merged = old(s, { outcomes: ['built', 'built', 'merged'] });
+  const twice = old(s, { outcomes: ['built', 'built', 'merged', 'merged'] });
+  const names = [closed, merged, twice].map((b) => b.name);
+  repo(s, 'push', '-q', 'origin', ...names);
+  await later(s, 1000);
+  assert.deepEqual(branches(s), [...names].sort());
+  s.git(join(s.dir, 'origin'), 'branch', '-D', ...names);
+  await later(s, 1002);
+  assert.deepEqual(branches(s), []);
+});
+
+test('the branch of a parked task stays three times as long, unless its work was continued', async (t) => {
+  const s = setup(t, [], KEEP);
+  const parked = old(s, { state: 'parked' });
+  const continued = old(s, { state: 'parked' });
+  settle(s, sendAs(s, 'lead', 'relay', 'task', [], `Go on.\n\nContinue-from: ${continued.name}`), 'done');
+  const tried = old(s, { state: 'parked' });
+  settle(s, sendAs(s, 'lead', 'relay', 'task', [], `Continue-from: ${tried.name}`), 'parked');
+  await later(s, 29);
+  assert.deepEqual(branches(s), [parked.name, tried.name].sort());
+  await later(s, 31);
+  assert.deepEqual(branches(s), []);
+});
+
+test('a branch that a waiting task continues from stays', async (t) => {
+  const s = setup(t, [], KEEP);
+  const named = old(s);
+  const waits = sendAs(s, 'lead', 'app', 'task', [], `Go on.\n\nContinue-from: ${named.name}`);
+  await later(s, 11);
+  assert.deepEqual(branches(s), [named.name]);
+  settle(s, waits, 'done', 'app');
+  await later(s, 13);
+  assert.deepEqual(branches(s), []);
+});
+
+test('a folder left over from a crash goes with its branch, and a folder elsewhere keeps it', async (t) => {
+  const s = setup(t, [], KEEP);
+  const left = old(s);
+  const tree = join(s.dir, 'work', left.task);
+  repo(s, 'worktree', 'add', '-q', tree, left.name);
+  writeFileSync(join(tree, 'half.txt'), 'half\n');
+  const elsewhere = old(s);
+  repo(s, 'worktree', 'add', '-q', join(s.dir, 'mine'), elsewhere.name);
+  const waiting = old(s);
+  const running = join(s.dir, 'work', waiting.task);
+  repo(s, 'worktree', 'add', '-q', running, waiting.name);
+  sendAs(s, 'github', 'app', 'task', ['--re', waiting.task]);
+  await later(s, 11);
+  assert.deepEqual(branches(s), [elsewhere.name, waiting.name].sort());
+  assert.ok(!existsSync(tree));
+  assert.ok(existsSync(join(s.dir, 'mine')) && existsSync(running));
+});
+
+test('a locked worktree in the work folder keeps its branch until it is unlocked', async (t) => {
+  const s = setup(t, [], KEEP);
+  const { task, name } = old(s);
+  const tree = join(s.dir, 'work', task);
+  repo(s, 'worktree', 'add', '-q', tree, name);
+  repo(s, 'worktree', 'lock', tree);
+  await later(s, 11);
+  assert.deepEqual(branches(s), [name]);
+  assert.ok(existsSync(join(tree, 'README.md')));
+  repo(s, 'worktree', 'unlock', tree);
+  await later(s, 13);
+  assert.deepEqual(branches(s), []);
+  assert.ok(!existsSync(tree));
+});
+
+test('a locked worktree in the work folder stays, whatever is checked out there', async (t) => {
+  const s = setup(t, [], KEEP);
+  const detached = old(s);
+  const other = old(s);
+  const trees = [detached, other].map(({ task }) => join(s.dir, 'work', task));
+  repo(s, 'worktree', 'add', '-q', '--detach', trees[0], detached.name);
+  repo(s, 'worktree', 'add', '-q', '-b', 'feature', trees[1], other.name);
+  for (const tree of trees) {
+    writeFileSync(join(tree, 'half.txt'), 'half\n');
+    repo(s, 'worktree', 'lock', tree);
+  }
+  await later(s, 11);
+  assert.deepEqual(branches(s), ['feature', detached.name, other.name].sort());
+  for (const tree of trees) assert.equal(readFileSync(join(tree, 'half.txt'), 'utf8'), 'half\n');
+  for (const tree of trees) repo(s, 'worktree', 'unlock', tree);
+  await later(s, 13);
+  assert.deepEqual(branches(s), ['feature']);
+  assert.ok(!trees.some((tree) => existsSync(tree)));
+});
+
+// Both end on the same day as they begin: a look that was not allowed doesn't use up the one of the day.
+test('while STOP is set no branch is deleted', async (t) => {
+  const s = setup(t, [], KEEP);
+  const { name } = old(s);
+  const stop = join(s.dir, 'mail', 'STOP');
+  writeFileSync(stop, '');
+  await later(s, 11);
+  assert.deepEqual(branches(s), [name]);
+  rmSync(stop);
+  await later(s, 11);
+  assert.deepEqual(branches(s), []);
+});
+
+test('while the disk is too full no branch is deleted', async (t) => {
+  const s = diskSetup(t, [], { '*': 1 }, KEEP);
+  const { name } = old(s);
+  await later(s, 11, 'run.json', fakeDisk);
+  assert.deepEqual(branches(s), [name]);
+  setFree(s, {});
+  await later(s, 11, 'run.json', fakeDisk);
+  assert.deepEqual(branches(s), []);
+});
+
+test('while the branches cannot be fetched no branch is deleted and the log says why', async (t) => {
+  const s = setup(t, [], KEEP);
+  const { name } = old(s);
+  renameSync(join(s.dir, 'origin'), join(s.dir, 'away'));
+  writeFileSync(join(s.dir, 'days'), '11');
+  const res = await s.start(fakeClock).ended;
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stderr, /no old branch was deleted: could not fetch the other branches/);
+  assert.deepEqual(branches(s), [name]);
+  renameSync(join(s.dir, 'away'), join(s.dir, 'origin'));
+  await later(s, 13);
+  assert.deepEqual(branches(s), []);
+});
+
+test('with a message that cannot be read no branch is deleted', async (t) => {
+  const s = setup(t, [], KEEP);
+  const { name } = old(s);
+  writeFileSync(join(s.dir, 'mail', 'mail', 'lead', '20260101T000000000Z-0123abcd.md'), 'no header\n');
+  await later(s, 11);
+  assert.deepEqual(branches(s), [name]);
+});
+
+test('two runners on one clone delete only the branches of their own tasks', async (t) => {
+  const s = setup(t, [], KEEP);
+  const config = JSON.parse(readFileSync(join(s.dir, 'run.json'), 'utf8'));
+  writeFileSync(join(s.dir, 'app.json'), JSON.stringify({ ...config, agent: 'app', work: 'work-app', outbox: 'outbox-app', keepBranchesDays: 100 }));
+  const relay = old(s);
+  const app = old(s, { to: 'app' });
+  await later(s, 11);
+  assert.deepEqual(branches(s), [app.name]);
+  await later(s, 11, 'app.json');
+  assert.deepEqual(branches(s), [app.name], 'it keeps its own for longer');
+  const again = old(s);
+  await later(s, 101, 'app.json');
+  assert.deepEqual(branches(s), [again.name]);
+  assert.ok(relay.name !== again.name);
 });

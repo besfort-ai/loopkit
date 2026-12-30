@@ -16,6 +16,7 @@ import { LIMIT_SUBJECT, dayBudget, limitMessage } from './lib/day-budget.mjs';
 import { isDiskFull, lowDisk, wrote } from './lib/disk.mjs';
 import { ID, hasSecret, writeAtomic } from './lib/files.mjs';
 import { asksToKeepCommits } from './lib/keep-commits.mjs';
+import { branchCleaner } from './lib/old-branches.mjs';
 import { DIFF, Unavailable, baseRef, cleanEnv, fence, findForbidden, fitReport, git, loadConfig, mail, mustGit, mustNetworkGit, networkGit, oneLine, run, sleep, stopOnSignal } from './lib/proc.mjs';
 import { MAX_PUBLIC_TEXT, textProblem } from './lib/public-text.mjs';
 import { SECRET, cleanSandboxStubs, commitSafe, continueFrom, keepWork, stagedHasSecret } from './lib/unfinished.mjs';
@@ -564,6 +565,8 @@ async function main() {
   if (!values.config) throw new Error('usage: loop-run --config loop.run.json [--once]');
   const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['mail', 'repo', 'work', 'outbox', 'visibilityFile'] });
   if (!(typeof config.minFreeGb === 'number' && config.minFreeGb >= 0)) throw new Error('minFreeGb must be a number of 0 or more');
+  const days = config.keepBranchesDays;
+  if (days !== undefined && !(Number.isInteger(days) && days > 0)) throw new Error('keepBranchesDays must be a whole number above 0, for example 30');
   stopOnSignal(config);
   let waitFor = waiter(config);
   for (;;) {
@@ -579,9 +582,12 @@ async function main() {
     }
   }
   const day = dayBudget(config, join(config.work, 'day-costs.run.json'));
+  const removeOldBranches = branchCleaner(config, { fetch: fetchBranches, drop: dropWorktree });
   for (;;) {
     const full = lowDisk(config);
     const { stopped, msg } = nextMessage(config, full);
+    // Here no task runs. A full disk and STOP leave everything as it is.
+    if (!full && !stopped) await removeOldBranches();
     // Before the claim too, for the same reasons as the limit for the day below.
     if (msg && full) {
       console.error(`${new Date().toISOString()} ${msg.id} ${full}`);

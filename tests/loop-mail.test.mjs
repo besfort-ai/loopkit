@@ -158,6 +158,32 @@ test('a text keeps the indentation of its first line, without empty lines around
   assert.equal(ok('relay', ['inbox']).messages[0].body, '    first\n  second');
 });
 
+test('all lists the messages of every agent with their receipts, and what cannot be read', (t) => {
+  const { root, ok } = mailbox(t);
+  const { id } = ok('project', task, 'List them.');
+  ok('relay', ['claim', id]);
+  const question = ok('relay', ['send', '--to', 'app', '--type', 'question', '--subject', 'Field?', '--re', id], 'upn?').id;
+  ok('app', ['claim', question]);
+  ok('relay', ['finish', id, '--state', 'parked', '--note', 'no server']);
+  const answer = ok('app', ['send', '--to', 'relay', '--type', 'answer', '--subject', 'upn', '--re', question], 'upn').id;
+  const bad = 'mail/app/20261221T220000000Z-00000001.md';
+  writeFileSync(join(root, bad), 'no header\n');
+
+  const { messages, problems } = ok(null, ['all']);
+  const byId = Object.fromEntries(messages.map((m) => [m.id, m]));
+  assert.deepEqual(Object.keys(byId).sort(), [id, question, answer].sort());
+  assert.equal(messages.length, 3);
+  const { receipt, ...message } = byId[id];
+  assert.deepEqual(message, { id, from: 'project', to: 'relay', type: 'task', thread: id, subject: 'Read AD users', body: 'List them.' });
+  assert.equal(receipt.state, 'parked');
+  assert.equal(receipt.note, 'no server');
+  assert.equal(byId[question].thread, id);
+  assert.equal(byId[question].receipt.state, 'claimed');
+  assert.equal(byId[answer].receipt, null, 'nobody has claimed it yet');
+  assert.deepEqual(problems.map((p) => p.file), [bad]);
+  assert.match(problems[0].reason, /has no header/);
+});
+
 const result = ['send', '--to', 'project', '--type', 'result', '--subject', 'Done'];
 
 test('a result carries its outcome to the inbox and the thread', (t) => {

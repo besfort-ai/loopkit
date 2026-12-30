@@ -249,6 +249,13 @@ const commands = {
       .map((m) => ({ ...m, trust: trustOf(config, m), receipt: readReceipt(root, m.to, m.id) }));
   },
 
+  // Every message with its receipt, and what could not be read, for a program that has to know all threads.
+  all(root) {
+    const config = loadConfig(root);
+    const { messages, problems } = readAll(root, config);
+    return { messages: messages.map((m) => ({ ...m, receipt: readReceipt(root, m.to, m.id) })), problems };
+  },
+
   beat(root, opts) {
     const config = loadConfig(root);
     const agent = requireAgent(config, opts.as);
