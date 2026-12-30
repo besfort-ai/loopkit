@@ -7,6 +7,7 @@ import { future, isBusy, limitedUntil, otherWants, weekLeft } from './account.mj
 import { writeAtomic } from './files.mjs';
 import { readRegular } from './outbox.mjs';
 import { mail } from './proc.mjs';
+import { MAX_TAKEOVERS, checkMinutes, isLong } from './takeover.mjs';
 import { continuedBranches } from './unfinished.mjs';
 
 const AWAY = 5 * 60_000;
@@ -34,6 +35,7 @@ export function readTeam(config, path) {
   }
   // A fixed reviewer has no name here, so nobody could tell whether it wrote a change.
   if (!config.reviewers || !config.visibilityFile) throw new Error(`${path} names several agents, and that needs reviewers and visibilityFile too`);
+  checkMinutes(config);
   config.builders ??= [{ agent: config.builder, outbox: config.outbox }];
   for (const [list, key] of [['builders', 'outbox'], ['reviewers', 'verdicts']]) {
     const ok = Array.isArray(config[list]) && config[list].length > 0 && config[list].every((one) => NAME.test(one?.agent) && one[key] && typeof one[key] === 'string');
@@ -89,47 +91,57 @@ const describeWait = (cards) => cards.map(({ agent, limitedUntil: until, away })
 
 export const byUrgency = (a, b) => (b.priority ?? 0) - (a.priority ?? 0) || (a.id < b.id ? -1 : 1);
 
-// Everybody who worked on a task of this thread, or of one that it goes on from. The branch is in the clone of the
-// first of them. "builder" gets the tasks. It counts for a thread that the mailbox doesn't know any more.
+// Everybody who worked on a task of this thread, or of one that it goes on from, also who gave one back. The newest
+// branch is in the clone of the first of them. "builder" gets the tasks. It counts for a thread that the mailbox
+// doesn't know any more.
 export function writersOf(messages, thread, builder) {
   const writers = new Set();
   const threads = new Set([thread]);
   for (const id of threads) {
     const tasks = messages.filter((msg) => msg.thread === id && msg.type === 'task');
     const started = tasks.filter((msg) => msg.receipt);
-    for (const msg of started) writers.add(msg.receipt.agent ?? msg.to);
+    for (const { to, receipt } of started.toReversed()) {
+      const { agent = to, prior = [], untouched } = receipt;
+      for (const one of untouched ? [...prior, agent] : [agent, ...prior]) writers.add(one);
+    }
     if (id !== thread && !started.length) writers.add(builder);
     for (const branch of tasks.flatMap(continuedBranches)) threads.add(branch.replace(/^task\//, ''));
   }
   return [...writers];
 }
 
-// The tasks and questions that nobody has begun, the most urgent first. None while somebody works on one, because a
-// repository has one build at a time.
+const isReleased = (msg) => msg.receipt?.state === 'released';
+
+// The tasks and questions that nobody works on, the most urgent first. None while somebody works on one, because a
+// repository has one build at a time. What follows a task that was given back waits for it, because both use one branch.
 function openBuilds(messages, builder) {
   const work = messages.filter((msg) => msg.to === builder && ['task', 'question'].includes(msg.type));
-  if (work.some((msg) => msg.receipt && !['done', 'parked'].includes(msg.receipt.state))) return [];
-  return work.filter((msg) => !msg.receipt).sort(byUrgency);
+  if (work.some((msg) => msg.receipt && !['done', 'parked', 'released'].includes(msg.receipt.state))) return [];
+  const isFree = (msg) => isReleased(msg) || (!msg.receipt && !work.some((other) => other.thread === msg.thread && isReleased(other)));
+  return work.filter(isFree).sort(byUrgency);
 }
 
-// Work on a branch goes on where the branch is.
-function mayBuild(messages, msg, agent) {
-  const [owner = agent] = writersOf(messages, msg.thread, msg.to);
-  return owner === agent;
+// Work on a branch goes on where the branch is. What was given back at a limit can go to everybody, unless nobody
+// would be left to review it then.
+function mayBuild(messages, msg, agent, reviewers) {
+  const writers = writersOf(messages, msg.thread, msg.to);
+  if (!isReleased(msg)) return (writers[0] ?? agent) === agent;
+  return writers.includes(agent) || reviewers.some((reviewer) => reviewer !== agent && !writers.includes(reviewer));
 }
 
-// For a builder: the message that the publisher gave to it.
+// For a builder: the build that the publisher gave to it, or nothing.
 export function givenBuild(config) {
   if (!config.visibilityFile) throw new Error('this agent shares its tasks with others (teams in mail.json), and that needs visibilityFile, because it reads next to it which task it gets');
   const build = readJson(teamPath(config))?.build;
-  return build?.agent === config.agent ? build.id : '';
+  return build?.agent === config.agent ? build : null;
 }
 
 // For a builder: what it would begin next, or nothing. An agent with several repositories takes the most urgent task
 // of all, so it asks for one task at a time. "ask" shows this wish to its other programs.
 export function wantedBuild(config, builder, ask) {
   const { messages } = mail(config, ['all']);
-  const want = limitedUntil() ? undefined : openBuilds(messages, builder).find((msg) => mayBuild(messages, msg, config.agent));
+  const reviewers = Object.keys(readJson(teamPath(config))?.reviewers ?? {});
+  const want = limitedUntil() ? undefined : openBuilds(messages, builder).find((msg) => mayBuild(messages, msg, config.agent, reviewers));
   ask(want && { id: want.id, priority: want.priority });
   return want && !isBusy() && otherWants().every((other) => byUrgency(want, other) < 0) ? want : null;
 }
@@ -158,45 +170,59 @@ export function teamRound(config, isHandled) {
   if (names.toSorted().join() !== sharing.toSorted().join()) throw new Error(`builders names ${names.join(', ')}, and mail.json lets ${sharing.join(', ')} work on the tasks of ${config.builder}. Both have to name the same agents`);
   const old = readJson(path) ?? {};
   let build = old.build ?? null;
+  // How often each open task went to another agent at a usage limit.
+  const isOpen = (id) => messages.some((msg) => msg.id === id && !['done', 'parked'].includes(msg.receipt?.state));
+  const takeovers = Object.fromEntries(Object.entries(old.takeovers ?? {}).filter(([id]) => isOpen(id)));
   const reviews = Object.fromEntries(Object.entries(old.reviews ?? {}).filter(([id, turn]) => !isHandled(id) && existsSync(join(turn.outbox, `${id}.json`))));
   const told = (old.told ?? []).filter((id) => !isHandled(id));
   const builders = config.builders.map(({ agent, outbox }) => readCard(outbox, agent));
   const reviewers = config.reviewers.map(({ agent, verdicts }) => readCard(verdicts, agent));
   const folders = Object.fromEntries(config.reviewers.map(({ agent, verdicts }) => [agent, verdicts]));
-  const save = () => writeAtomic(path, JSON.stringify({ reviewers: folders, reviews, told, build }, null, 2) + '\n');
+  const save = () => writeAtomic(path, JSON.stringify({ reviewers: folders, reviews, told, build, takeovers }, null, 2) + '\n');
   save();
+  const canBuild = (msg, { agent }) => mayBuild(messages, msg, agent, Object.keys(folders));
 
   return {
     // Gives the most urgent task to an agent that asks for it. Returns what still waits, and for whom. A task that
     // was given stays given, because its agent may begin at any moment.
     giveBuild() {
       const given = messages.find((msg) => msg.id === build?.id);
-      if (given && !given.receipt && names.includes(build.agent)) return `task ${build.id} for ${build.agent} to begin`;
+      // One that was begun and given back since then has to be given again.
+      const isWaiting = given && (!given.receipt || (isReleased(given) && given.receipt.releases === build.releases));
+      if (isWaiting && names.includes(build.agent)) return `task ${build.id} for ${build.agent} to begin`;
       build = null;
       const open = names.length > 1 ? openBuilds(messages, config.builder) : [];
       for (const msg of open) {
-        const chosen = choose(builders.filter((card) => card.wants === msg.id && mayBuild(messages, msg, card.agent)));
+        const chosen = choose(builders.filter((card) => card.wants === msg.id && canBuild(msg, card)));
         if (!chosen) continue;
         build = { id: msg.id, agent: chosen.agent };
+        if (isReleased(msg)) {
+          const { agent: last, releases } = msg.receipt;
+          if (last !== chosen.agent) takeovers[msg.id] = (takeovers[msg.id] ?? 0) + 1;
+          // Where the work is, for the agent that goes on with it.
+          Object.assign(build, { releases, takeovers: takeovers[msg.id] ?? 0, savedIn: config.builders.find(({ agent }) => agent === last)?.outbox });
+          if (last !== chosen.agent) console.log(`${new Date().toISOString()} ${msg.id} ${chosen.agent} takes the build over from ${last}`);
+        }
         break;
       }
       save();
       if (build || !open.length) return '';
-      const able = builders.filter((card) => mayBuild(messages, open[0], card.agent));
+      const able = builders.filter((card) => canBuild(open[0], card));
       return `task ${open[0].id} for ${describeWait(able) || `${writersOf(messages, open[0].thread, config.builder)[0]}, which has its branch and is not in builders`}`;
     },
 
     // Whether this agent did the task. Whoever has the folder is the author, whatever the note says.
     isFrom(id, agent) {
       const msg = messages.find((one) => one.id === id);
-      const isAuthor = Boolean(msg?.receipt) && (msg.receipt.agent ?? msg.to) === agent;
+      const isAuthor = Boolean(msg?.receipt) && !isReleased(msg) && (msg.receipt.agent ?? msg.to) === agent;
       if (!isAuthor) sayOnce(`${id} refused what ${agent} handed over, because it is not the task of this agent`);
       return isAuthor;
     },
 
     // Returns whose verdict counts ("verdicts" is the folder), and for whom the review waits. "nobody" is called once
-    // when all reviewers wrote a part of the change.
-    review(note, digest, { agent: author, outbox }, nobody) {
+    // when all reviewers wrote a part of the change. "hasVerdict" says whether a folder holds one for this version.
+    // With "gaveUp", which says why, the change is parked.
+    review(note, digest, { agent: author, outbox }, nobody, hasVerdict) {
       const writers = new Set([author, ...writersOf(messages, note.thread, config.builder)]);
       const allowed = reviewers.filter((card) => !writers.has(card.agent));
       if (!allowed.length) {
@@ -207,26 +233,53 @@ export function teamRound(config, isHandled) {
         }
         return { waits: `review of ${note.id} for an agent that didn't write it` };
       }
-      let card = allowed.find(({ agent }) => agent === reviews[note.id]?.agent);
-      if (!card || reviews[note.id].digest !== digest) {
-        const hasOther = ({ agent }) => Object.entries(reviews).some(([id, turn]) => id !== note.id && !isHandled(id) && turn.agent === agent);
-        card ??= choose(allowed.map((one) => ({ ...one, busy: one.busy || hasOther(one) })));
+      const hasOther = ({ agent }) => Object.entries(reviews).some(([id, turn]) => id !== note.id && !isHandled(id) && turn.agent === agent);
+      const pick = (cards) => choose(cards.map((one) => ({ ...one, busy: one.busy || hasOther(one) })));
+      const turn = reviews[note.id];
+      const prior = turn?.prior ?? [];
+      let card = allowed.find(({ agent }) => agent === turn?.agent);
+      // Without anybody who is free it stays where it is, and goes on with whoever is back first.
+      if (card && isLong(config, card.limitedUntil) && !hasVerdict(folders[card.agent])) {
+        const last = card;
+        if (prior.length >= MAX_TAKEOVERS) return { gaveUp: `other agents took the review over ${MAX_TAKEOVERS} times at a usage limit, and ${last.agent}, which has it now, is at its limit too, until ${last.limitedUntil}` };
+        card = pick(allowed.filter((one) => one !== last)) ?? last;
+        if (card !== last) {
+          prior.push(last.agent);
+          console.log(`${new Date().toISOString()} ${note.id} ${card.agent} takes the review over from ${last.agent}`);
+        }
+      }
+      if (!card || turn.agent !== card.agent || turn.digest !== digest) {
+        card ??= pick(allowed);
         if (!card) return { waits: `review of ${note.id} for ${describeWait(allowed)}` };
         // A correction may be a little larger. A reviewer that didn't have the thread before can't know that it is one.
         const followUp = messages.some((msg) => msg.thread === note.thread && msg.id < note.id && isHandled(msg.id));
-        reviews[note.id] = { agent: card.agent, digest, outbox, followUp };
+        reviews[note.id] = { agent: card.agent, digest, outbox, followUp, ...(prior.length && { prior }) };
         save();
+      }
+      for (const agent of new Set(prior)) {
+        if (agent !== card.agent && folders[agent] && hasVerdict(folders[agent])) sayOnce(`${note.id} refused the late review of ${agent}, because ${card.agent} has it now`);
       }
       return { verdicts: folders[card.agent], waits: `review of ${note.id} by ${describeWait([card])}` };
     },
 
-    // For the status: who has what, and until when an agent is at its limit.
+    // For the status: who has what, who had it before, and until when an agent is at its limit.
     view() {
-      const begun = names.length > 1 && messages.find((msg) => msg.to === config.builder && msg.receipt?.state === 'claimed');
+      const shared = names.length > 1 ? messages.filter((msg) => msg.to === config.builder) : [];
+      const begun = shared.find((msg) => msg.receipt?.state === 'claimed');
       const building = begun ? { id: begun.id, agent: begun.receipt.agent ?? begun.to } : build;
-      const reviewing = Object.entries(reviews).filter(([id]) => !isHandled(id)).map(([id, { agent }]) => ({ id, kind: 'review', agent }));
+      // One that was given back has no agent until it is given again.
+      const waiting = shared.filter((msg) => isReleased(msg) && msg.id !== building?.id).map(({ id }) => ({ id, agent: null }));
+      const line = (kind, { id, agent }, had = []) => {
+        const prior = [...new Set(had)].filter((name) => name !== agent);
+        return { id, kind, agent, ...(prior.length && { prior }) };
+      };
+      const builds = [...(building ? [building] : []), ...waiting].map((one) => {
+        const receipt = messages.find((msg) => msg.id === one.id)?.receipt;
+        return line('build', one, receipt ? [...(receipt.prior ?? []), receipt.agent] : []);
+      });
+      const reviewing = Object.entries(reviews).filter(([id]) => !isHandled(id)).map(([id, turn]) => line('review', { id, agent: turn.agent }, turn.prior));
       const limits = [...builders, ...reviewers].filter((card) => card.limitedUntil).map((card) => [card.agent, card.limitedUntil]);
-      return { work: [...(building ? [{ id: building.id, kind: 'build', agent: building.agent }] : []), ...reviewing], limits: Object.fromEntries(limits) };
+      return { work: [...builds, ...reviewing], limits: Object.fromEntries(limits) };
     },
   };
 }

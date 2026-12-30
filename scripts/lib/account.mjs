@@ -38,6 +38,7 @@ export function future(time) {
 
 // "infos" is what Claude Code said about the limits of the plan during a run. "refused" says that the service refused
 // the run. Only a refusal with the time when it ends is a limit. Without one, an outage or a short pause is meant.
+// Returns until when the limit holds, or nothing if it isn't one.
 export function noteLimits(infos, refused) {
   for (const info of infos) {
     const week = info?.unifiedWindows?.seven_day ?? (info?.rateLimitType === 'seven_day' ? info : null);
@@ -45,10 +46,11 @@ export function noteLimits(infos, refused) {
   }
   if (!refused) {
     if (known('limit').until) note('limit', { until: '' });
-    return;
+    return '';
   }
   const until = future((infos.findLast((info) => info?.status === 'rejected')?.resetsAt ?? 0) * 1000);
   if (until) note('limit', { until });
+  return until;
 }
 
 export const limitedUntil = () => future(known('limit').until);

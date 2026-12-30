@@ -63,7 +63,7 @@ For agents in separate sessions, accounts or tools that should hand each other w
 | `loop-review.mjs` | A separate review of every finished change, before anything becomes public |
 | `loop-publish.mjs` | Checks the change again, opens the pull request and merges it when it's green. The only one with a token |
 
-Several agents can share the work of one repository: a free one builds the most urgent task, another one reviews it, and nobody reviews their own work. See [Several agents](docs/unattended.md#several-agents).
+Several agents can share the work of one repository: a free one builds the most urgent task, another one reviews it, and nobody reviews their own work. When one reaches its usage limit in the middle, another one goes on from there. See [Several agents](docs/unattended.md#several-agents).
 
 Some files are better merged by a person, for example those that describe servers. Name them in `askPaths` of `loop-publish`, or set `askAlways` for the whole repository. Agents still build and review such a change and open the pull request, but the publisher never merges it. GitHub itself doesn't hold anybody back in a private repository without rules: only the publisher keeps to this setting.
 

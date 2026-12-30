@@ -1909,6 +1909,32 @@ test('two runners on one clone delete only the branches of their own tasks', asy
   assert.ok(relay.name !== again.name);
 });
 
+test('the branch of a task that another agent took over goes when that one is finished, not before', async (t) => {
+  const s = setup(t, [], { ...KEEP, visibilityFile: 'visibility/v.json' });
+  const path = join(s.dir, 'mail', 'mail.json');
+  writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), teams: { relay: ['relay', 'app'] } }));
+  const task = sendAs(s, 'lead', 'relay', 'task', []);
+  const name = `task/${task}`;
+  branch(s, name);
+  // An older version of the change is merged, so only the task itself keeps the branch.
+  result(s, task, 'merged');
+  s.mail(['claim', task, '--as', 'relay']);
+  s.mail(['release', task, '--as', 'relay']);
+  // One that never was with this agent stays.
+  const others = sendAs(s, 'lead', 'relay', 'task', []);
+  settle(s, others, 'done', 'app');
+  result(s, others, 'merged');
+  branch(s, `task/${others}`);
+  await later(s, 11);
+  assert.ok(branches(s).includes(name), 'given back');
+  s.mail(['claim', task, '--as', 'app']);
+  await later(s, 13);
+  assert.ok(branches(s).includes(name), 'with the other agent');
+  s.mail(['finish', task, '--as', 'app', '--state', 'done']);
+  await later(s, 15);
+  assert.deepEqual(branches(s), [`task/${others}`]);
+});
+
 // Waits until the sign of life was written twice more, each time with the same state and note.
 async function repeated(s, state, note) {
   for (let i = 0; i < 2; i += 1) {

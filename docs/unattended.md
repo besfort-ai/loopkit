@@ -87,7 +87,7 @@ A verdict from an older version doesn't name the kind and counts as made for a p
 - The costs are the estimates Claude Code reports, not your bill.
 - When a check fails, the builder and the report get at most 8,000 characters: the first lines that look like an error (from Go, Node's test runner, compilers such as TypeScript's, or Python) with some lines around them, and the end of the output. Without such a line it is the beginning and the end. What is left out is marked, colour codes are removed, and `No space left on device` is named in the first line.
 - The full output of the last failed check is in `work/<thread id>.check.log`, and the report of a parked task names it. The next run of the checks for this task replaces or removes it, and it goes when the task is finished. Output that looks like it holds a secret is not written there, shown to the builder or put into the report, which says so.
-- A usage limit or an outage isn't an attempt. The runner waits and tries again.
+- A usage limit or an outage isn't an attempt. The runner waits and tries again. When several agents share the tasks, a long limit gives the task to [another agent](#when-an-agent-reaches-its-limit).
 - The most urgent task goes first (`loop-mail send --priority 9`, from 0 to 9, without it 0), and among equal ones the oldest. A task to fix something is as urgent as the one it belongs to.
 - [Several agents](#several-agents) can share the tasks.
 - A fetch or push that never answers is ended, see [below](#commands-that-use-the-network).
@@ -155,11 +155,11 @@ Every task leaves a branch `task/<id>` in `repo`. Set `keepBranchesDays` in the 
 It looks once a day, between two tasks, not while `STOP` is set or the disk is too full. A branch goes when its last commit is older than that many days, unless:
 
 - A pull request may still be open. A change that was handed over stays until a result in the mailbox says that it is merged or closed. So without `loop-publish`, or when the merge [needs a check](#keep-the-commits), such a branch stays. A branch that is at the origin without such a result stays too. So does one that was handed over more than once, for example after a review refused it, even with such a result, because the result can be about an older version. It goes once its branch on GitHub is deleted.
-- A task or question of its thread waits, such as a fix after a review.
+- A task or question of its thread waits or is being worked on, also by another agent, such as a fix after a review.
 - A task that waits names it with `Continue-from:`.
 - Its task is parked and no task that continued from it is done. Then it stays three times as long, counted from the last commit or from when it was parked, whichever is later.
 - It is checked out outside the folder of its task in `work`, or the worktree in that folder is locked, whatever is checked out there.
-- Its thread has no task or question for this runner in the mailbox, for example after you cleaned up the mailbox, or because it belongs to another runner that uses the same `repo`. A task in another mailbox is not seen, also not its `Continue-from:`.
+- Its thread has no task or question that this runner has now or had before it gave it to [another agent](#when-an-agent-reaches-its-limit), for example after you cleaned up the mailbox, or because it belongs to another runner that uses the same `repo`. A task in another mailbox is not seen, also not its `Continue-from:`.
 
 When in doubt it keeps the branch. While the mailbox holds a message that can't be read, or the branches can't be fetched, it deletes nothing and the log says why. It only deletes local branches named `task/` and an id, never one at the origin. A folder that was left in `work` for such a branch goes with it, with what was not committed there.
 
@@ -324,7 +324,7 @@ Only the publisher keeps to these settings. GitHub doesn't know about them. In a
 
 ## Several agents
 
-With one builder and one reviewer everything waits while one of them is at its usage limit, also when others have nothing to do. Name several, and a free agent takes the next task or review. Without these settings nothing changes.
+With one builder and one reviewer everything waits while one of them is at its usage limit, also when others have nothing to do. Name several, and a free agent takes the next task or review, or goes on with one that another agent can't finish now. Without these settings nothing changes.
 
 In `mail.json`, `teams` says who shares the tasks of a builder. Tasks are still sent to the first one (`app`):
 
@@ -364,6 +364,7 @@ Update all programs together, before you name several agents. Each new OS user n
 | Who | May | Why |
 | --- | --- | --- |
 | Another builder | Read the mailbox, and write to its own folders in `mail`, `receipts` and `status` | Its tasks and its reports |
+| Every builder | Read the `outbox` of each other builder | The saved work of a task it takes over |
 | Another builder or reviewer | Read the folder of `visibilityFile` | Public or private, and what it gets to do |
 | Every reviewer | Read the `outbox` of each builder | The changes to review |
 | The publisher | Read each `outbox` and each `verdicts` | The changes and the verdicts |
@@ -377,27 +378,41 @@ No builder may write to the outbox or the verdicts of somebody else, and nobody 
 - **A builder asks for a task when it has nothing to do.** With several repositories it asks for the most urgent task of all of them. If several ask, the one with the most left in its week gets it, then the order in the settings counts. When what is left isn't known for one of them, the log says so once and the order counts. It becomes known with the first run in which Claude Code reports it.
 - A review goes to a reviewer that has nothing to do, then in the same order. If all are busy, one of them gets it anyway.
 - A repository has one build at a time. A task starts two or three rounds (`pollSeconds`) after it was sent.
-- **Whoever began a task also gets what follows in its thread**, and a task that goes on from it with `Continue-from:`, because the branch is in its clone. Keep an agent in the list as long as its work is open.
-- **What has begun stays where it is.** When an agent reaches its limit in the middle of a build or a review, that work waits for it, and the repository starts no other build until then.
+- **Whoever worked on a task last also gets what follows in its thread**, and a task that goes on from it with `Continue-from:`, because the branch is in its clone. Keep an agent in the list as long as its work is open.
 
 What an agent knows about its limit is in `loopkit` in the folder of its sign-in (`CLAUDE_CONFIG_DIR`, or `~/.claude`). Only a refusal that says until when counts as a limit. An outage doesn't.
 
+### When an agent reaches its limit
+
+A build or a review that has begun goes to another agent when the usage limit lasts longer than `takeoverMinutes`. The default is 10, and any number of 0 or more is allowed. Set it in `loop-run` for builds and in `loop-publish` for reviews. A shorter limit is waited out. So is an outage, and a refusal that doesn't say until when.
+
+- **A build** is saved in the outbox of its agent, as `<id>.saved` and `<id>.saved.bundle`, and the agent gives the task back in the mailbox. From then on the task belongs to nobody, and `loop-publish` gives it to an agent that asks for it, like any other task. That one starts with the same files, also in the middle of a merge, where files with open conflicts still count as not solved and are named to it, and with the money and the attempts used so far, the reason why the last attempt was refused and all messages of the thread. Files that git ignores are not saved. The branch named with `Continue-from:` comes along too, but one that is already in the clone of that agent only moves forward, so newer commits there stay.
+- **A review** starts again from the beginning with another reviewer. The rule below about who wrote the change holds as before.
+- When all are at their limit, the work waits for the first one that is back. That can be the one that had it before.
+- Nobody takes over a build when nobody would be left to review it. So with two agents that both build and review, a build waits for its own agent. Name a third reviewer to avoid that.
+- Work that looks like it holds a secret isn't handed over. That counts for every commit that `main` doesn't have, also on the branch named with `Continue-from:`, for the last text of the agent and for the reason of the last refusal. Nor is work larger than 50 MB. The task stays with its agent, which waits for the end of the limit. So does a task while `STOP` is set. The log says why.
+- **A task has one agent at a time.** What an agent hands over for a task that is no longer its own is refused, and the log says so. The same holds for a late verdict.
+- **After three takeovers** the build or the review is parked when its agent reaches the limit once more. A parked build keeps its [work](#unfinished-work). For a parked review the lead gets `needs-person`, and one more task in the same thread leads to a new one.
+- When the saved work is missing or broken, the task is parked. What follows in its thread goes to the agent that gave it back, because the branch with the earlier commits is there. When it can't be read, for example because a right is missing, the agent shows `waiting` with the reason and tries again.
+
+The agent that takes over a build runs the code that the other one wrote, for example in the checks. So let only agents share tasks that may run each other's code.
+
 ### Nobody reviews their own work
 
-`loop-publish` leaves out the agent whose outbox a change comes from, and everybody who worked on a task in its thread or in one that it goes on from. If nobody is left, the change isn't published, and the lead gets `needs-person` once. If the others are at their limit, the review waits for them. A change in the outbox of an agent that didn't have the task is refused, and the log says so.
+`loop-publish` leaves out the agent whose outbox a change comes from, and everybody who worked on a task in its thread or in one that it goes on from, also if they gave it back. If nobody is left, the change isn't published, and the lead gets `needs-person` once. If the others are at their limit, the review waits for them. A change in the outbox of an agent that didn't have the task is refused, and the log says so.
 
 ### Who has it now
 
-The status of `loop-publish` in the mailbox has a field `team`. `work` says who has a task (`build`) or a review (`review`), `limits` until when an agent is at its limit, and `note` for whom something waits:
+The status of `loop-publish` in the mailbox has a field `team`. `work` says who has a task (`build`) or a review (`review`) and in `prior` who had it before, `limits` until when an agent is at its limit, and `note` for whom something waits. `agent` is `null` while a task that was given back waits for its next agent:
 
 ```json
 {
-  "work": [{ "id": "20260101T000000000Z-0123abcd", "kind": "build", "agent": "second" }],
+  "work": [{ "id": "20260101T000000000Z-0123abcd", "kind": "build", "agent": "second", "prior": ["app"] }],
   "limits": { "app": "2026-01-01T15:00:00.000Z" }
 }
 ```
 
-A program that hands out tasks sends them to the first builder, but `built`, `unchanged` and `parked` can come from every agent in `teams`. In `thread` and `all` of `loop-mail` the receipt of a shared task has the field `agent`.
+A program that hands out tasks sends them to the first builder, but `built`, `unchanged` and `parked` can come from every agent in `teams`. In `thread` and `all` of `loop-mail` the receipt of a shared task has the field `agent`, and `prior` for those who had it before. Its state can be `released`, which means that it was given back and is not finished.
 
 ## Stop
 

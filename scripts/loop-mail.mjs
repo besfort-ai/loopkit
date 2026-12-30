@@ -18,6 +18,8 @@ import { ID, hasSecret, writeAtomic } from './lib/files.mjs';
 
 const TYPES = ['task', 'question', 'answer', 'result', 'note'];
 const FINAL_STATES = ['done', 'parked'];
+// Begun by an agent that gave it back unfinished. Every agent that shares the work may claim it again.
+const RELEASED = 'released';
 // What a result reports, for programs. docs/unattended.md says what each value means.
 const OUTCOMES = ['built', 'unchanged', 'merged', 'merged-needs-person', 'closed', 'waiting', 'needs-person', 'parked'];
 const NAME = /^[a-z][a-z0-9-]{0,31}$/;
@@ -128,7 +130,7 @@ function readState(path, states) {
 }
 
 function readReceipt(root, agent, id) {
-  return readState(receiptPath(root, agent, id), ['claimed', ...FINAL_STATES]);
+  return readState(receiptPath(root, agent, id), ['claimed', RELEASED, ...FINAL_STATES]);
 }
 
 // Who may work on a message: its receiver, and for a task or a question every agent that shares the work of it.
@@ -137,14 +139,21 @@ const teamOf = (config, { to, type }) => (['task', 'question'].includes(type) ? 
 const workersOf = (config, msg) => teamOf(config, msg) ?? [msg.to];
 
 // The receipt. With a team it has the name of its agent, and also one that has left the team counts. Otherwise all
-// that this agent has finished would be new again.
+// that this agent has finished would be new again. A released one counts only when nobody has the message now, and of
+// several the newest. "prior" names the others who had it, the last one first, and "releases" says how often it was
+// given back.
 function receiptOf(root, config, msg) {
   if (!teamOf(config, msg)) return readReceipt(root, msg.to, msg.id);
-  for (const agent of config.agents) {
+  const all = config.agents.flatMap((agent) => {
     const receipt = readReceipt(root, agent, msg.id);
-    if (receipt) return { ...receipt, agent };
-  }
-  return null;
+    return receipt ? [{ ...receipt, agent }] : [];
+  });
+  if (!all.length) return null;
+  const isReleased = (receipt) => receipt.state === RELEASED;
+  const releases = all.reduce((sum, receipt) => sum + (receipt.releases ?? 0), 0);
+  const last = all.find((receipt) => !isReleased(receipt)) ?? all.reduce((a, b) => (b.at > a.at ? b : a));
+  const prior = all.filter((receipt) => receipt !== last).sort((a, b) => (b.at > a.at ? 1 : -1)).map(({ agent }) => agent);
+  return { ...last, ...(releases && { releases }), ...(prior.length && { prior }) };
 }
 
 function requireAgent(config, agent) {
@@ -225,8 +234,14 @@ const commands = {
       const workers = workersOf(config, msg);
       if (!workers.includes(agent)) continue;
       const receipt = receiptOf(root, config, msg);
+      const shared = workers.length > 1 && { shared: true };
+      if (receipt?.state === RELEASED) {
+        // New for everybody. The attempts are those of this agent alone.
+        open.push({ ...msg, ...shared, state: 'new', releases: receipt.releases, attempts: readReceipt(root, agent, msg.id)?.attempts ?? 0 });
+        continue;
+      }
       if (receipt && (FINAL_STATES.includes(receipt.state) || (receipt.agent ?? agent) !== agent)) continue;
-      open.push({ ...msg, ...(workers.length > 1 && { shared: true }), state: receipt?.state ?? 'new', attempts: receipt?.attempts ?? 0 });
+      open.push({ ...msg, ...shared, state: receipt?.state ?? 'new', attempts: receipt?.attempts ?? 0 });
     }
     const shares = Object.values(config.teams ?? {}).some((team) => team.length > 1 && team.includes(agent));
     return { stopped: existsSync(join(root, 'STOP')), ...(shares && { shares }), messages: open, problems };
@@ -238,11 +253,12 @@ const commands = {
     const msg = findFor(root, config, agent, id);
     if (msg.type === 'task' && existsSync(join(root, 'STOP'))) throw new MailError('STOP is set, no new work');
     const old = readReceipt(root, agent, id);
-    const holder = receiptOf(root, config, msg)?.agent ?? agent;
+    const current = receiptOf(root, config, msg);
+    const holder = (current?.state !== RELEASED && current?.agent) || agent;
     if (holder !== agent) throw new MailError(`message ${id} belongs to ${holder}`, EXIT.taken);
     if (old && FINAL_STATES.includes(old.state)) throw new MailError(`message ${id} is already ${old.state}`, EXIT.taken);
-    if (old && !opts.resume) throw new MailError(`message ${id} is already claimed (use --resume)`, EXIT.taken);
-    const receipt = { state: 'claimed', attempts: (old?.attempts ?? 0) + 1, at: new Date().toISOString() };
+    if (old && old.state !== RELEASED && !opts.resume) throw new MailError(`message ${id} is already claimed (use --resume)`, EXIT.taken);
+    const receipt = { state: 'claimed', attempts: (old?.attempts ?? 0) + 1, at: new Date().toISOString(), ...(old?.releases && { releases: old.releases }) };
     try {
       writeAtomic(receiptPath(root, agent, id), JSON.stringify(receipt) + '\n', { exclusive: !old });
     } catch (err) {
@@ -250,6 +266,20 @@ const commands = {
       throw err;
     }
     return { ...msg, trust: trustOf(config, msg), attempts: receipt.attempts };
+  },
+
+  // Gives a claimed message back unfinished, so that another agent can go on with it.
+  release(root, opts, [id]) {
+    const config = loadConfig(root);
+    const agent = requireAgent(config, opts.as);
+    const msg = findFor(root, config, agent, id);
+    if (!teamOf(config, msg)) throw new MailError(`nobody shares the work on message ${id}`);
+    if (existsSync(join(root, 'STOP'))) throw new MailError('STOP is set, so nobody else could go on with it');
+    const old = readReceipt(root, agent, id);
+    if (old?.state !== 'claimed') throw new MailError(`message ${id} is not claimed by ${agent}`, EXIT.taken);
+    const receipt = { ...old, state: RELEASED, releases: (old.releases ?? 0) + 1, at: new Date().toISOString() };
+    writeAtomic(receiptPath(root, agent, id), JSON.stringify(receipt) + '\n');
+    return { id, ...receipt };
   },
 
   finish(root, opts, [id]) {
@@ -262,7 +292,7 @@ const commands = {
     const old = readReceipt(root, agent, id);
     if (!old) throw new MailError(`claim ${id} before finishing it`);
     if (old.state !== 'claimed') throw new MailError(`message ${id} is already ${old.state}`, EXIT.taken);
-    const receipt = { ...old, state: opts.state, at: new Date().toISOString(), note: opts.note || '', costUsd };
+    const receipt = { ...old, state: opts.state, at: new Date().toISOString(), note: opts.note || '', costUsd, ...(opts.untouched && { untouched: true }) };
     writeAtomic(receiptPath(root, agent, id), JSON.stringify(receipt) + '\n');
     return { id, ...receipt };
   },
@@ -311,8 +341,9 @@ const commands = {
       const row = { beat, stale: age === null || age > config.staleMinutes, new: 0, claimed: 0, done: 0, parked: 0, broken: 0, costUsd: 0 };
       for (const msg of messages) {
         const receipt = receiptOf(root, config, msg);
-        if ((receipt?.agent ?? msg.to) !== agent) continue;
-        row[receipt?.state ?? 'new'] += 1;
+        const isNew = !receipt || receipt.state === RELEASED;
+        if (((!isNew && receipt.agent) || msg.to) !== agent) continue;
+        row[isNew ? 'new' : receipt.state] += 1;
         row.costUsd += Number(receipt?.costUsd) || 0;
       }
       agents[agent] = row;
@@ -339,6 +370,8 @@ function main() {
       team: { type: 'string' },
       priority: { type: 'string' },
       cost: { type: 'string' },
+      // For "finish": this agent did nothing for the message, so whoever had it before has the newest work.
+      untouched: { type: 'boolean' },
       resume: { type: 'boolean' },
     },
   });

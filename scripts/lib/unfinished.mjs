@@ -146,6 +146,13 @@ function describe(tree, commit, files, left) {
   ].filter(Boolean).join('\n');
 }
 
+// Names the files whose merge conflicts git still counts as open, for the agent that goes on. Empty without any.
+export function openConflicts(tree) {
+  const files = names(git(tree.path, ['diff', '--name-only', '--diff-filter=U', '-z']).out);
+  const more = files.length > MAX_LISTED ? ` and ${files.length - MAX_LISTED} more` : '';
+  return files.length ? `These files still have merge conflicts, solve them first: ${files.slice(0, MAX_LISTED).map(plainName).join(', ')}${more}.` : '';
+}
+
 // Commits what may be kept and describes the branch. With "secret", which says why, the caller must not show any
 // other text of the agent either. With "failed" the folder is still needed.
 export function keepWork(config, tree) {

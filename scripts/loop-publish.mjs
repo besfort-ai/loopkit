@@ -24,7 +24,7 @@ import { findWorkNotes, textProblem } from './lib/public-text.mjs';
 import { readTeam, teamPath, teamRound } from './lib/team.mjs';
 import { askVisibility, readVisibility, writeVisibility } from './lib/visibility.mjs';
 
-const DEFAULTS = { ...OUTBOX_DEFAULTS, visibilityFile: '', requiredChecks: [], askPaths: [], askAlways: false, reviewerTokenFile: '', pollSeconds: 60, networkMinutes: 10, stopSeconds: 10 };
+const DEFAULTS = { ...OUTBOX_DEFAULTS, visibilityFile: '', requiredChecks: [], askPaths: [], askAlways: false, reviewerTokenFile: '', pollSeconds: 60, networkMinutes: 10, stopSeconds: 10, takeoverMinutes: 10 };
 const REQUIRED = ['agent', 'builder', 'reportTo', 'mail', 'outbox', 'repo', 'state', 'slug', 'tokenFile'];
 const MAX_VERDICT = 256 * 1024;
 const MAX_NAMES = 50;
@@ -149,7 +149,18 @@ async function publish(config, gh, file, from, { again, waiting, round }) {
       return 'sent back';
     }
     const nobody = (why) => tell(config, config.reportTo, 'result', note.id, `Nobody may review: ${note.title}`, `The change is not published, because ${why}. It waits until another agent is named there.`, 'needs-person');
-    const turn = round ? round.review(note, digest, from, nobody) : { verdicts: config.verdicts, waits: `review of ${file}` };
+    const hasVerdict = (verdicts) => {
+      try {
+        return Boolean(verdictFor({ verdicts }, note, digest));
+      } catch {
+        return false;
+      }
+    };
+    const turn = round ? round.review(note, digest, from, nobody, hasVerdict) : { verdicts: config.verdicts, waits: `review of ${file}` };
+    if (turn.gaveUp) {
+      tell(config, config.reportTo, 'result', note.id, `Review parked: ${note.title}`, `The change is not published, because ${turn.gaveUp}. Nothing new is public. For a new review, give one more task in the same thread.`, 'needs-person');
+      return 'parked';
+    }
     const verdict = turn.verdicts && verdictFor(turn, note, digest);
     if (!verdict) {
       waiting.push(turn.waits);
