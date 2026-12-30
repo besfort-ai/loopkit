@@ -88,6 +88,8 @@ A verdict from an older version doesn't name the kind and counts as made for a p
 - When a check fails, the builder and the report get at most 8,000 characters: the first lines that look like an error (from Go, Node's test runner, compilers such as TypeScript's, or Python) with some lines around them, and the end of the output. Without such a line it is the beginning and the end. What is left out is marked, colour codes are removed, and `No space left on device` is named in the first line.
 - The full output of the last failed check is in `work/<thread id>.check.log`, and the report of a parked task names it. The next run of the checks for this task replaces or removes it, and it goes when the task is finished. Output that looks like it holds a secret is not written there, shown to the builder or put into the report, which says so.
 - A usage limit or an outage isn't an attempt. The runner waits and tries again.
+- The most urgent task goes first (`loop-mail send --priority 9`, from 0 to 9, without it 0), and among equal ones the oldest. A task to fix something is as urgent as the one it belongs to.
+- [Several agents](#several-agents) can share the tasks.
 - A fetch or push that never answers is ended, see [below](#commands-that-use-the-network).
 - `forbidden` holds patterns that must not become public, such as ticket numbers. Keep this file out of the public repository.
 - Optional model routing: set `effort` (`low`, `medium`, `high`), `escalateModel` (for example `"opus"`), `escalateEffort`, and `escalatePattern` (a regex that ignores case). A new task starts on `model` (default `"sonnet"`) with `effort`. When `escalateModel` is set, it is used with `escalateEffort`:
@@ -223,7 +225,7 @@ Your own agents can set it with `loop-mail send --type result --outcome <value>`
 
 ## loop-review
 
-Needs `outbox`, `verdicts` (a folder only the reviewer can write to), `repo` (its own clone) and `work`. It reads every finished change before anything becomes public and writes a verdict for exactly these commits, this title and this public text. Add your own points to look for in `rules`. Without `visibilityFile` every repository is reviewed as a public one, see [above](#public-or-private).
+Needs `outbox`, `verdicts` (a folder only the reviewer can write to), `repo` (its own clone) and `work`. It reads every finished change before anything becomes public and writes a verdict for exactly these commits, this title and this public text. Add your own points to look for in `rules`. With [several reviewers](#several-agents) each has a service and a folder of its own. Without `visibilityFile` every repository is reviewed as a public one, see [above](#public-or-private).
 
 Optional tiered review routing: set `smallModel` (for example `"sonnet"`), `smallEffort`, `smallDiffLines` (default `150`), and `escalatePaths` (path names that always use `model`, such as `"auth"` or `"migrations"`). Small diffs that touch no protected or escalated path run on `smallModel`; larger or sensitive diffs stay on `model` (default `"opus"`).
 
@@ -319,6 +321,83 @@ A change that touches such a file is pushed and opened as a pull request as usua
 `protectedPaths` is stronger: a change to a file that is in both lists is refused, and nothing is pushed. It takes names only, no patterns. To leave one of its defaults, such as `.github`, to a person, set `protectedPaths` without it in the settings of `loop-publish` and `loop-review`.
 
 Only the publisher keeps to these settings. GitHub doesn't know about them. In a private repository without rules it holds nobody back: everyone who may write there can merge, and so can every program with such a token. Where GitHub offers rules, require an approval by a code owner for the same files too.
+
+## Several agents
+
+With one builder and one reviewer everything waits while one of them is at its usage limit, also when others have nothing to do. Name several, and a free agent takes the next task or review. Without these settings nothing changes.
+
+In `mail.json`, `teams` says who shares the tasks of a builder. Tasks are still sent to the first one (`app`):
+
+```json
+{
+  "agents": ["lead", "app", "second", "github"],
+  "taskFrom": ["lead", "github"],
+  "teams": { "app": ["app", "second"] }
+}
+```
+
+`loop-publish` gets both lists, in the order you prefer. `outbox` and `verdicts` outside of them no longer count then:
+
+```json
+{
+  "visibilityFile": "/srv/app/visibility/visibility.json",
+  "builders": [
+    { "agent": "app", "outbox": "/srv/app/outbox" },
+    { "agent": "second", "outbox": "/srv/app-second/outbox" }
+  ],
+  "reviewers": [
+    { "agent": "reviewer", "verdicts": "/srv/app/verdicts" },
+    { "agent": "second", "verdicts": "/srv/app-second/verdicts" }
+  ]
+}
+```
+
+- Each builder is a `loop-run` of its own and each reviewer a `loop-review` of its own, with its own OS user, sign-in, clone, `work` and `outbox` or `verdicts`. All use the same `visibilityFile`, and every builder the same mailbox.
+- Set `onlyAssigned` to `true` for every reviewer you add. It then does nothing until `loop-publish` has named it. The settings of the first builder and the first reviewer stay as they are.
+- Leave out `builders` to have only several reviewers. `teams` isn't needed then.
+- Give one agent the same name in both lists and one OS user for all its programs, also those for other repositories. Under two names it could review its own work.
+- Name only agents that have a sign-in for Claude and access to the repository of their own. Nobody gets that from these settings.
+- To go back, leave one name in each list and in `teams`. Without the lists the fixed reviewer would also review again what others have reviewed before, and without `teams` the tasks that others have finished would be new again. An agent that leaves stays in `agents` for the same reason.
+
+Update all programs together, before you name several agents. Each new OS user needs these rights, and no others:
+
+| Who | May | Why |
+| --- | --- | --- |
+| Another builder | Read the mailbox, and write to its own folders in `mail`, `receipts` and `status` | Its tasks and its reports |
+| Another builder or reviewer | Read the folder of `visibilityFile` | Public or private, and what it gets to do |
+| Every reviewer | Read the `outbox` of each builder | The changes to review |
+| The publisher | Read each `outbox` and each `verdicts` | The changes and the verdicts |
+
+No builder may write to the outbox or the verdicts of somebody else, and nobody but the publisher gets the token.
+
+### Who gets what
+
+- **Only `loop-publish` decides**, in a file next to the `visibilityFile`. So nothing is given out twice, also not after a restart.
+- An agent at its limit gets nothing new. Neither does one that shows no sign of life for five minutes, or that waits for money or space.
+- **A builder asks for a task when it has nothing to do.** With several repositories it asks for the most urgent task of all of them. If several ask, the one with the most left in its week gets it, then the order in the settings counts. When what is left isn't known for one of them, the log says so once and the order counts. It becomes known with the first run in which Claude Code reports it.
+- A review goes to a reviewer that has nothing to do, then in the same order. If all are busy, one of them gets it anyway.
+- A repository has one build at a time. A task starts two or three rounds (`pollSeconds`) after it was sent.
+- **Whoever began a task also gets what follows in its thread**, and a task that goes on from it with `Continue-from:`, because the branch is in its clone. Keep an agent in the list as long as its work is open.
+- **What has begun stays where it is.** When an agent reaches its limit in the middle of a build or a review, that work waits for it, and the repository starts no other build until then.
+
+What an agent knows about its limit is in `loopkit` in the folder of its sign-in (`CLAUDE_CONFIG_DIR`, or `~/.claude`). Only a refusal that says until when counts as a limit. An outage doesn't.
+
+### Nobody reviews their own work
+
+`loop-publish` leaves out the agent whose outbox a change comes from, and everybody who worked on a task in its thread or in one that it goes on from. If nobody is left, the change isn't published, and the lead gets `needs-person` once. If the others are at their limit, the review waits for them. A change in the outbox of an agent that didn't have the task is refused, and the log says so.
+
+### Who has it now
+
+The status of `loop-publish` in the mailbox has a field `team`. `work` says who has a task (`build`) or a review (`review`), `limits` until when an agent is at its limit, and `note` for whom something waits:
+
+```json
+{
+  "work": [{ "id": "20260101T000000000Z-0123abcd", "kind": "build", "agent": "second" }],
+  "limits": { "app": "2026-01-01T15:00:00.000Z" }
+}
+```
+
+A program that hands out tasks sends them to the first builder, but `built`, `unchanged` and `parked` can come from every agent in `teams`. In `thread` and `all` of `loop-mail` the receipt of a shared task has the field `agent`.
 
 ## Stop
 

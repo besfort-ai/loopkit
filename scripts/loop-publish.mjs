@@ -21,10 +21,11 @@ import { asksToKeepCommits, inspectCommits, mergeCommitProblem, mergedProblem } 
 import { OUTBOX_DEFAULTS, changedFiles, cleanName, collect, fetchBase, inspect, isOutdated, mainChanged, matchesPath, meetingPoint, readRegular, unpack } from './lib/outbox.mjs';
 import { baseRef, fitReport, git, loadConfig, mail, mustGit, mustNetworkGit, oneLine, sleep, stopOnSignal, tail } from './lib/proc.mjs';
 import { findWorkNotes, textProblem } from './lib/public-text.mjs';
+import { readTeam, teamPath, teamRound } from './lib/team.mjs';
 import { askVisibility, readVisibility, writeVisibility } from './lib/visibility.mjs';
 
 const DEFAULTS = { ...OUTBOX_DEFAULTS, visibilityFile: '', requiredChecks: [], askPaths: [], askAlways: false, reviewerTokenFile: '', pollSeconds: 60, networkMinutes: 10, stopSeconds: 10 };
-const REQUIRED = ['agent', 'builder', 'reportTo', 'mail', 'outbox', 'verdicts', 'repo', 'state', 'slug', 'tokenFile'];
+const REQUIRED = ['agent', 'builder', 'reportTo', 'mail', 'outbox', 'repo', 'state', 'slug', 'tokenFile'];
 const MAX_VERDICT = 256 * 1024;
 const MAX_NAMES = 50;
 // So many rounds in a row GitHub may show another commit that the publisher pushed itself, before a person hears of it.
@@ -97,8 +98,8 @@ async function holdsPublished(config, gh, { branch }, sha) {
 }
 
 // Null as long as there is no review of exactly this version.
-function verdictFor(config, note, digest) {
-  const path = join(config.verdicts, `${note.id}.json`);
+function verdictFor({ verdicts }, note, digest) {
+  const path = join(verdicts, `${note.id}.json`);
   if (!existsSync(path)) return null;
   const verdict = JSON.parse(readRegular(path, MAX_VERDICT));
   return verdict.digest === digest ? verdict : null;
@@ -129,9 +130,10 @@ function reviewedCommit(config, note, sha, { start, at }) {
   return meetingPoint(config, commit) === start ? commit : '';
 }
 
-// "again" collects the digests of the changes that need a new review.
-async function publish(config, gh, file, again) {
-  const { note, digest, bundle } = collect(config, file, join(config.state, 'incoming'));
+// "again" collects the digests of the changes that need a new review, and "waiting" what each of them waits for.
+// "from" is the builder and its outbox. "round" says who reviews, when several agents may.
+async function publish(config, gh, file, from, { again, waiting, round }) {
+  const { note, digest, bundle } = collect({ ...config, outbox: from.outbox }, file, join(config.state, 'incoming'));
   try {
     const keepCommits = keepsCommits(config, note);
     const work = await unpack(config, note, bundle);
@@ -146,8 +148,13 @@ async function publish(config, gh, file, again) {
       tell(config, config.builder, 'task', note.id, `Fix: ${note.title}`, `The change is not published because ${unfit}. Nothing new is public. Hand it over again on the same branch, with a title and a public text for the commit and the pull request. Everything else belongs in the work notes.`);
       return 'sent back';
     }
-    const verdict = verdictFor(config, note, digest);
-    if (!verdict) return '';
+    const nobody = (why) => tell(config, config.reportTo, 'result', note.id, `Nobody may review: ${note.title}`, `The change is not published, because ${why}. It waits until another agent is named there.`, 'needs-person');
+    const turn = round ? round.review(note, digest, from, nobody) : { verdicts: config.verdicts, waits: `review of ${file}` };
+    const verdict = turn.verdicts && verdictFor(turn, note, digest);
+    if (!verdict) {
+      waiting.push(turn.waits);
+      return '';
+    }
     if (verdict.approve !== true) {
       tell(config, config.builder, 'task', note.id, `Fix: ${note.title}`, `The review refused the change. Nothing is public yet. Fix it on the same branch.\n${tail(String(verdict.text))}`);
       return 'sent back';
@@ -200,6 +207,7 @@ async function publish(config, gh, file, again) {
     if (verdict.private === true && !(await askVisibility(gh))) {
       if (!config.visibilityFile) throw new Error('the review was for a private repository, and it is public now. Set visibilityFile, so that the reviewer hears of it');
       again.push(digest);
+      waiting.push(turn.waits);
       return '';
     }
     const text = { title: note.title, body: `${forPerson && `${forPerson}\n\n`}${note.publicText}\n\n---\nWritten and reviewed by automated agents.` };
@@ -494,15 +502,29 @@ async function pass(config, gh) {
   const before = readVisibility(config).again;
   await tellVisibility(before);
   const again = [];
-  const files = existsSync(config.outbox) ? readdirSync(config.outbox).filter((f) => f.endsWith('.json')).sort() : [];
-  for (const file of files) {
+  let round = null;
+  let builders = config.builders ?? [{ agent: config.builder, outbox: config.outbox }];
+  try {
+    if (config.reviewers) {
+      round = teamRound(config, (id) => existsSync(join(config.state, 'handled', `${id}.json`)));
+      const open = round.giveBuild();
+      if (open) waiting.push(open);
+    } else if (config.visibilityFile) {
+      // What an earlier list left would make the fixed reviewer wait for its turn.
+      rmSync(teamPath(config), { force: true });
+    }
+  } catch (err) {
+    failures.push(`who builds and who reviews: ${err.message}`);
+    // Nothing goes out while nobody can tell who may review it.
+    if (config.reviewers) builders = [];
+  }
+  const work = builders.flatMap((from) => (existsSync(from.outbox) ? readdirSync(from.outbox).filter((f) => f.endsWith('.json')).map((file) => ({ file, from })) : []));
+  for (const { file, from } of work.sort((a, b) => (a.file < b.file ? -1 : 1))) {
     try {
       if (existsSync(join(config.state, 'handled', file))) continue;
-      const outcome = await publish(config, gh, file, again);
-      if (!outcome) {
-        waiting.push(`review of ${file}`);
-        continue;
-      }
+      if (round && !round.isFrom(file.replace(/\.json$/, ''), from.agent)) continue;
+      const outcome = await publish(config, gh, file, from, { again, waiting, round });
+      if (!outcome) continue;
       writeAtomic(join(config.state, 'handled', file), JSON.stringify({ outcome, at: new Date().toISOString() }) + '\n');
       console.log(`${new Date().toISOString()} ${file} ${outcome}`);
     } catch (err) {
@@ -519,7 +541,7 @@ async function pass(config, gh) {
     }
   }
   const state = failures.length ? 'trouble' : waiting.length ? 'waiting' : 'idle';
-  beat(config, state, [...failures, ...waiting].join(' | '));
+  beat(config, state, [...failures, ...waiting].join(' | '), round ? ['--team', JSON.stringify(round.view())] : []);
   for (const failure of failures) console.error(`loop-publish: ${failure}`);
   return failures.length;
 }
@@ -528,6 +550,7 @@ async function main() {
   const { values } = parseArgs({ options: { config: { type: 'string' }, once: { type: 'boolean' } } });
   if (!values.config) throw new Error('usage: loop-publish --config loop.publish.json [--once]');
   const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['mail', 'outbox', 'verdicts', 'repo', 'state', 'tokenFile', 'reviewerTokenFile', 'visibilityFile'] });
+  readTeam(config, resolve(values.config));
   const names = config.requiredChecks;
   if (!Array.isArray(names) || !names.every((name) => typeof name === 'string' && name.trim())) {
     throw new Error(`requiredChecks in ${values.config} has to be a list of names, for example ["test"]`);

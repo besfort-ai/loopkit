@@ -12,9 +12,10 @@ let timer;
 // Shows a state. On a full disk the old one stays until the next repeat, which is no reason to stop.
 // The repeat runs in this process and writes before anything else goes on. So it ends with the process, stops when
 // the process hangs, and can't come after a newer state.
-export function beat(config, state, note = '') {
+// "more" are further options for loop-mail beat.
+export function beat(config, state, note = '', more = []) {
   clearTimeout(timer);
-  const write = () => mail(config, ['beat', '--state', state, '--note', oneLine(note)]);
+  const write = () => mail(config, ['beat', '--state', state, '--note', oneLine(note), ...more]);
   const seconds = Math.max(MIN_SECONDS, Math.min(config.pollSeconds, MAX_SECONDS));
   let failed = false;
   const repeatLater = () => {

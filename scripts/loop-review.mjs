@@ -9,6 +9,7 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { whileRunning } from './lib/account.mjs';
 import { beat } from './lib/beat.mjs';
 import { askClaude } from './lib/claude.mjs';
 import { LIMIT_SUBJECT, dayBudget, limitMessage } from './lib/day-budget.mjs';
@@ -17,11 +18,14 @@ import { inspectCommits, newCommits, newMerges, readCommit } from './lib/keep-co
 import { OUTBOX_DEFAULTS, changedLineCount, collect, inspect, meetingPoint, readRegular, unpack } from './lib/outbox.mjs';
 import { DIFF, baseRef, fence, findForbidden, git, loadConfig, mail, mustGit, sleep, stopOnSignal } from './lib/proc.mjs';
 import { textProblem } from './lib/public-text.mjs';
+import { ownTurns, writeCard } from './lib/team.mjs';
 import { readVisibility } from './lib/visibility.mjs';
 
 const DEFAULTS = {
   ...OUTBOX_DEFAULTS,
   visibilityFile: '',
+  // For one of several reviewers: without a word of the publisher it reviews nothing.
+  onlyAssigned: false,
   claude: 'claude',
   model: 'opus',
   effort: '',
@@ -161,7 +165,8 @@ function isFollowUpRound(config, note) {
   return false;
 }
 
-async function review(config, day, note, bundle, isPrivate) {
+// "turn" comes from the publisher, when several agents may review.
+async function review(config, day, note, bundle, isPrivate, turn) {
   const sha = await unpack(config, note, bundle);
   const main = mustGit(config.repo, ['rev-parse', '--verify', baseRef(config)]);
   const problem = inspect(config, note, sha);
@@ -175,7 +180,7 @@ async function review(config, day, note, bundle, isPrivate) {
   // The same change can be in the difference at the end and in its commits, so the larger of the two counts.
   const history = [...commits.flatMap(({ text, isMerge, diff: own }) => [text, isMerge ? '' : own]), ...merges.byHand.map(({ diff: own }) => own)].join('\n');
   const lines = Math.max(...[diff, history].map(changedLineCount));
-  const followUp = config.fixGraceLines > 0 && isFollowUpRound(config, note);
+  const followUp = config.fixGraceLines > 0 && (turn ? turn.followUp === true : isFollowUpRound(config, note));
   const maxLines = config.maxDiffLines + (followUp ? config.fixGraceLines : 0);
   if (lines > maxLines) {
     const graceNote = followUp ? ` (including ${config.fixGraceLines} grace lines for follow-up fixes)` : '';
@@ -201,7 +206,7 @@ async function review(config, day, note, bundle, isPrivate) {
   mustGit(config.repo, ['worktree', 'add', '--quiet', '--detach', tree, sha]);
   try {
     const { model, effort } = chooseReviewModel(config, sha, start, lines, note.keepCommits);
-    const result = await askClaude(config, {
+    const result = await whileRunning(() => askClaude(config, {
       cwd: tree,
       prompt: buildPrompt(config, note, diff, isPrivate, commits, merges),
       budget: granted,
@@ -212,7 +217,7 @@ async function review(config, day, note, bundle, isPrivate) {
       effort,
       // Read only, and without the instructions and settings of the branch under review.
       args: ['--restricted', '--safe-mode', '--permission-mode', 'dontAsk', '--tools', 'Read,Grep,Glob'],
-    });
+    }));
     if (result.kind === 'unavailable') return null;
     // Cut off by the limit for the day, which says nothing about the change. So there is no verdict yet.
     if (result.kind === 'over-budget' && granted < config.maxReviewUsd) {
@@ -233,21 +238,35 @@ async function review(config, day, note, bundle, isPrivate) {
 }
 
 // Saves reading every old bundle again each minute. A changed file has a new ctime.
-const fingerprint = (config, file) => [file, file.replace(/json$/, 'bundle')].map((name) => lstatSync(join(config.outbox, name)).ctimeMs).join();
+const fingerprint = (outbox, file) => [join(outbox, file), join(outbox, file.replace(/json$/, 'bundle'))].map((path) => `${path} ${lstatSync(path).ctimeMs}`).join();
 
-async function pass(config, day, seen) {
+async function pass(config, day, seen, show) {
   let failures = 0;
-  const files = existsSync(config.outbox) ? readdirSync(config.outbox).filter((f) => f.endsWith('.json')).sort() : [];
-  for (const file of files) {
+  try {
+    config.team = ownTurns(config);
+  } catch (err) {
+    console.error(`loop-review: whose turn it is can't be read: ${err.message}`);
+    // One of several waits until it can. A fixed reviewer needs no turns and goes on.
+    if (config.onlyAssigned || config.team) return 1;
+  }
+  show();
+  const turns = config.team?.reviews;
+  const listed = () => (existsSync(config.outbox) ? readdirSync(config.outbox).filter((f) => f.endsWith('.json')) : []);
+  const files = turns ? Object.keys(turns).map((id) => `${id}.json`) : listed();
+  for (const file of files.sort()) {
     try {
-      const now = fingerprint(config, file);
+      const turn = turns?.[file.replace(/\.json$/, '')];
+      const outbox = turn?.outbox ?? config.outbox;
+      const now = fingerprint(outbox, file);
       const visibility = readVisibility(config);
       // Only what the publisher names is reviewed again. Everything it published before stays as it is.
       const isAgain = (digest) => !visibility.private && visibility.again.includes(digest);
       const last = seen.get(file);
       if (last?.now === now && !isAgain(last.digest)) continue;
-      const { note, digest, bundle } = collect(config, file, join(config.work, 'incoming'));
+      const { note, digest, bundle } = collect({ ...config, outbox }, file, join(config.work, 'incoming'));
       try {
+        // The publisher hasn't seen this version yet.
+        if (turn && turn.digest !== digest) continue;
         const path = join(config.verdicts, `${note.id}.json`);
         const old = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {};
         if (old.digest === digest && !(old.private === true && isAgain(digest))) {
@@ -255,7 +274,7 @@ async function pass(config, day, seen) {
           continue;
         }
         if (visibility.problem) console.error(`${new Date().toISOString()} ${note.id} ${visibility.problem}`);
-        const verdict = await review(config, day, note, bundle, visibility.private);
+        const verdict = await review(config, day, note, bundle, visibility.private, turn);
         if (!verdict) continue;
         writeAtomic(path, JSON.stringify({ digest, thread: note.thread, at: new Date().toISOString(), private: visibility.private, ...verdict }, null, 2) + '\n');
         console.log(`${new Date().toISOString()} ${note.id} ${verdict.approve ? 'approved' : 'refused'} USD ${(verdict.costUsd ?? 0).toFixed(4)}`);
@@ -285,9 +304,20 @@ async function main() {
   const seen = new Map();
   // The first round can take as long as its reviews.
   if (day.mail) beat(config, 'working', 'Starting');
+  // For the publisher, also while a review runs, or it would take this agent for gone. The next one follows soon, so
+  // one that fails, for example on a full disk, must not end a review that is paid for.
+  const show = () => {
+    if (!config.team?.agent) return;
+    try {
+      writeCard(config.verdicts, config.team.agent, { waits: day.check()?.reason });
+    } catch (err) {
+      console.error(`loop-review: the sign of life for the publisher can't be written: ${err.message}`);
+    }
+  };
+  setInterval(show, Math.min(config.pollSeconds, 55) * 1000).unref();
   for (;;) {
     day.blocked = null;
-    const failures = await pass(config, day, seen);
+    const failures = await pass(config, day, seen, show);
     // Says so when the reviews of this round have reached the limit for the day.
     checkDay(config, day);
     if (day.blocked) console.error(`${new Date().toISOString()} waiting: ${day.blocked.reason}`);

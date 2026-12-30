@@ -38,7 +38,7 @@ function mayGo(config, branches, messages) {
     const thread = messages.filter((m) => m.thread === id);
     const work = thread.filter((m) => m.type === 'task' || m.type === 'question');
     // Others may use the same clone. Their tasks are not for this runner to judge.
-    if (!work.some((m) => m.to === config.agent)) return false;
+    if (!work.some((m) => (m.receipt?.agent ?? m.to) === config.agent)) return false;
     // Such as a fix that waits.
     if (work.some(isOpen) || waitedFor.has(name)) return false;
     const task = work.findLast((m) => m.type === 'task');

@@ -1,4 +1,5 @@
 // Runs Claude Code headless and sorts its result.
+import { noteLimits } from './account.mjs';
 import { cleanEnv, run, tail } from './proc.mjs';
 
 // One headless run. Returns { kind, costUsd, reason?, answer?, text? } with kind
@@ -11,7 +12,8 @@ export async function askClaude(config, { cwd, prompt, budget, schema, minutes, 
   const chosenEffort = effort ?? config.effort;
   const args = [
     '-p',
-    '--output-format', 'json',
+    // Line by line, because only this format says until when a usage limit holds. It needs --verbose.
+    '--output-format', 'stream-json', '--verbose',
     '--json-schema', JSON.stringify(schema),
     '--model', model ?? config.model,
     ...(chosenEffort ? ['--effort', chosenEffort] : []),
@@ -26,21 +28,29 @@ export async function askClaude(config, { cwd, prompt, budget, schema, minutes, 
     if (process.env[key]) secret[key] = process.env[key];
   }
   const env = cleanEnv({ ...secret, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1' });
-  const parse = (stdout) => {
+  const read = (text) => {
     try {
-      return JSON.parse(stdout);
+      return JSON.parse(text);
     } catch {
       return null;
     }
   };
+  const eventsOf = (stdout) => stdout.split('\n').map(read).filter((event) => typeof event === 'object' && event);
+  // The last event is the result. Any other event says only that the run didn't get that far.
+  const isResult = (data) => typeof data === 'object' && data !== null && !Array.isArray(data) && (data.type === 'result' || data.type === undefined);
+  const parse = (stdout) => [...eventsOf(stdout), read(stdout)].findLast(isResult);
   const costOf = (data) => Number(data?.total_cost_usd) || 0;
   const res = await run(config.claude, args, { cwd, env, input: prompt, minutes, onStopped: (stdout) => spent(costOf(parse(stdout))) });
+  const events = eventsOf(res.stdout);
   const data = parse(res.stdout);
+  const refused = Boolean(data?.is_error && data.terminal_reason === 'api_error');
+  // Without a result nothing is known about the limit, so what was known before stays.
+  if (data) noteLimits(events.filter((event) => event.type === 'rate_limit_event').map((event) => event.rate_limit_info), refused);
   const costUsd = costOf(data);
   spent(costUsd);
   if (res.timedOut) return { kind: 'failed', costUsd, reason: `no result after ${minutes} minutes` };
-  if (!data) return { kind: 'failed', costUsd, reason: tail(res.stderr || res.stdout || `exit ${res.code}`) };
-  if (data.is_error && data.terminal_reason === 'api_error') return { kind: 'unavailable', costUsd, reason: tail(String(data.result)) };
+  if (!data) return { kind: 'failed', costUsd, reason: tail(res.stderr || (events.length ? '' : res.stdout) || `exit ${res.code}`) };
+  if (refused) return { kind: 'unavailable', costUsd, reason: tail(String(data.result)) };
   if (data.subtype === 'error_max_budget_usd') return { kind: 'over-budget', costUsd, reason: 'the money limit for this task is used up', text: typeof data.result === 'string' ? data.result.trim() : '' };
   const answer = data.structured_output;
   if (data.is_error || !answer) return { kind: 'failed', costUsd, reason: tail(String(data.result ?? data.subtype)) };
