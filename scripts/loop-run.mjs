@@ -15,6 +15,7 @@ import { askClaude } from './lib/claude.mjs';
 import { LIMIT_SUBJECT, dayBudget, limitMessage } from './lib/day-budget.mjs';
 import { isDiskFull, lowDisk, wrote } from './lib/disk.mjs';
 import { ID, hasSecret, writeAtomic } from './lib/files.mjs';
+import { asksToKeepCommits } from './lib/keep-commits.mjs';
 import { DIFF, Unavailable, baseRef, cleanEnv, fence, findForbidden, fitReport, git, loadConfig, mail, mustGit, mustNetworkGit, networkGit, oneLine, run, sleep, stopOnSignal } from './lib/proc.mjs';
 import { MAX_PUBLIC_TEXT, textProblem } from './lib/public-text.mjs';
 import { SECRET, cleanSandboxStubs, commitSafe, continueFrom, keepWork, stagedHasSecret } from './lib/unfinished.mjs';
@@ -97,7 +98,8 @@ async function prepareWorktree(config, thread, warn) {
     return { path, branch, note: '' };
   }
   mustGit(config.repo, ['worktree', 'add', '--quiet', path, branch]);
-  const merge = git(path, ['merge', '--quiet', '--no-edit', baseRef(config)]);
+  // With a text of its own, because the one of git names the task, and this commit can become public.
+  const merge = git(path, ['merge', '--quiet', '-m', `Merge ${config.base} into this branch`, baseRef(config)]);
   const conflict = merge.ok ? '' : ` Merging ${config.base} left conflicts, solve them first.`;
   return { path, branch, note: `This branch already holds earlier work on this task.${conflict}` };
 }
@@ -124,22 +126,28 @@ function chooseModel(config, msg, history, attempt) {
   return { model: config.model, effort: config.effort };
 }
 
+// A merge that isn't committed yet. It counts as work also when it changes no file.
+const isMerging = (cwd) => git(cwd, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD']).ok;
+
 function commitAll(tree, title) {
   mustGit(tree.path, ['add', '--all']);
-  if (git(tree.path, ['diff', '--cached', '--quiet']).ok) return;
+  if (git(tree.path, ['diff', '--cached', '--quiet']).ok && !isMerging(tree.path)) return;
   mustGit(tree.path, ['commit', '--quiet', '--no-verify', '-m', title]);
 }
 
 const FOR_PUBLIC = `- The repository is public. Everything you write may be read by the public: code, comments, errors, page text, docs, title and publicText. Say what the software does and why. Leave out milestone or phase names, task, ticket and decision numbers, plans, and who asked for it.`;
 const FOR_PRIVATE = `- The repository is private. Only people with access to it read what you write, so code, comments and docs may hold internal content where it helps them. Never write down a secret. Say in title and publicText what the software does and why, without task or ticket numbers.`;
 
-function buildPrompt(config, msg, history, tree, lastFailure, draft, isPrivate) {
+const KEEP_COMMITS = `- The commits of this branch go out as they are, each with its author, its text and its changes. Bring in commits of another branch with "git merge --no-commit", so that they keep their ids, and never with a rebase, a squash or a cherry-pick. The program that started you commits the merge. Bring the branch up to date in the same way. Never change or remove a commit that is there. When a review refuses something that only a change to an earlier commit could solve, a new commit doesn't help: stop and answer with state "parked", and name the commit and what is wrong with it.`;
+
+function buildPrompt(config, msg, history, tree, lastFailure, draft, isPrivate, keepCommits) {
   const { code, wrap } = fence();
   const parts = [
     `You work alone on one task in the git repository in the current folder. Nobody can answer you while you work.`,
     `Rules:`,
     `- Follow AGENTS.md. Do only what the task asks. Write the failing test first when you change behaviour.`,
     `- Don't commit, push or open pull requests. The program that started you does that after its own checks.`,
+    keepCommits ? KEEP_COMMITS : '',
     `- Never weaken, skip or delete a test or a check to get green.`,
     isPrivate ? FOR_PRIVATE : FOR_PUBLIC,
     `- Give two texts. publicText goes into the commit and the pull request: for somebody who reads the code, what the whole change on this branch does and why, anything a reader has to know such as a change that breaks something, and one or two lines on the tests. At most ${MAX_PUBLIC_TEXT} characters. workNotes stay private: what didn't run and why, what is left, patches for somebody else, anything about the machine. None of that goes into title or publicText.`,
@@ -187,7 +195,7 @@ async function runChecks(config, tree, thread, state, result) {
   const found = findForbidden(config.forbidden, { diff: added, title: result.title, publicText: result.publicText });
   if (found) return `Internal notes must not be in the change, its title or its public text. Found: ${found}`;
   // Without a change nothing is published, so the texts are only for the report.
-  const unchanged = git(cwd, ['diff', '--cached', '--quiet', '--merge-base', baseRef(config)]).ok && mustGit(cwd, ['rev-list', '--count', `${baseRef(config)}..HEAD`]) === '0';
+  const unchanged = !isMerging(cwd) && git(cwd, ['diff', '--cached', '--quiet', '--merge-base', baseRef(config)]).ok && mustGit(cwd, ['rev-list', '--count', `${baseRef(config)}..HEAD`]) === '0';
   const unfit = !unchanged && textProblem(result);
   if (unfit) return `The change can't be published because ${unfit}. What is not for the commit and the pull request belongs in workNotes.`;
   // What an earlier check left is out of date now.
@@ -209,7 +217,8 @@ async function runChecks(config, tree, thread, state, result) {
 }
 
 // Returns a reason when the work must not leave this machine, and null when there is no commit to hand over.
-function handOver(config, msg, tree, result) {
+// "keepCommits" only asks the reviewer to read every commit. How it is merged, the publisher reads from the task itself.
+function handOver(config, msg, tree, result, keepCommits) {
   const range = `${baseRef(config)}..refs/heads/${tree.branch}`;
   if (mustGit(tree.path, ['rev-list', '--count', range]) === '0') return null;
   if (hasSecret(`${mustGit(tree.path, [...DIFF, '--unified=0', '--merge-base', baseRef(config), 'HEAD'])}\n${result.title}\n${fullText(result)}`)) {
@@ -221,7 +230,7 @@ function handOver(config, msg, tree, result) {
   renameSync(`${bundle}.tmp`, bundle);
   // The publisher looks for the .json, so it is written last.
   const { title, workNotes, forPerson } = result;
-  const note = { id: msg.id, thread: msg.thread, branch: tree.branch, base: config.base, title, publicText: result.publicText.trim(), workNotes, forPerson };
+  const note = { id: msg.id, thread: msg.thread, branch: tree.branch, base: config.base, title, publicText: result.publicText.trim(), workNotes, forPerson, ...(keepCommits && { keepCommits }) };
   writeAtomic(join(config.outbox, `${msg.id}.json`), JSON.stringify(note, null, 2) + '\n');
   return '';
 }
@@ -391,6 +400,7 @@ async function handle(config, day, msg) {
       }
     }
     let result;
+    let keepCommits = false;
     for (;;) {
       const budget = config.maxTaskUsd - state.costUsd;
       if (budget < 0.01) result = { kind: 'over-budget', costUsd: 0 };
@@ -411,7 +421,8 @@ async function handle(config, day, msg) {
         const history = mail(config, ['thread', msg.id]).filter((m) => m.id <= msg.id);
         const visibility = readVisibility(config);
         if (visibility.problem) console.error(`${new Date().toISOString()} ${msg.id} ${visibility.problem}`);
-        const prompt = buildPrompt(config, msg, history, tree, state.lastFailure, draft.note, visibility.private);
+        keepCommits = asksToKeepCommits(history, config.agent);
+        const prompt = buildPrompt(config, msg, history, tree, state.lastFailure, draft.note, visibility.private, keepCommits);
         const { model, effort } = chooseModel(config, msg, history, attempt);
         result = await askClaude(config, {
           cwd: tree.path,
@@ -479,7 +490,7 @@ async function handle(config, day, msg) {
           return end('parked', 'Parked: the change contains something that looks like a secret', result.title);
         }
         commitAll(tree, result.title);
-        const refused = handOver(config, msg, tree, result);
+        const refused = handOver(config, msg, tree, result, keepCommits);
         if (refused) return end('parked', `Parked: ${refused}`, result.title);
         const outcome = refused !== null ? 'built' : result.forPerson ? 'needs-person' : 'unchanged';
         // Without a change the public text has no limit, so it may be too long for the mailbox. With one, every text

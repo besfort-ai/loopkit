@@ -19,7 +19,7 @@ import { ID, hasSecret, writeAtomic } from './lib/files.mjs';
 const TYPES = ['task', 'question', 'answer', 'result', 'note'];
 const FINAL_STATES = ['done', 'parked'];
 // What a result reports, for programs. docs/unattended.md says what each value means.
-const OUTCOMES = ['built', 'unchanged', 'merged', 'merged-needs-person', 'closed', 'waiting', 'needs-person', 'parked'];
+const OUTCOMES = ['built', 'unchanged', 'merged', 'merged-needs-person', 'closed', 'waiting', 'blocked', 'needs-person', 'parked'];
 const NAME = /^[a-z][a-z0-9-]{0,31}$/;
 const MAX_BYTES = 64 * 1024;
 
@@ -48,6 +48,9 @@ function loadConfig(root) {
   return { maxThread: 8, staleMinutes: 30, ...config };
 }
 
+// Without empty lines around it. The first line keeps its indentation, because a line can count only without one.
+const trimBody = (text) => text.trimEnd().replace(/^\s*\n/, '');
+
 function parseMessage(text, from, id) {
   const match = text.match(/^---\n([\s\S]*?)\n---\n([\s\S]*)$/);
   if (!match) throw new MailError(`message ${id} has no header`);
@@ -64,7 +67,7 @@ function parseMessage(text, from, id) {
     thread: head.thread || id,
     subject: head.subject || '',
     ...(head.outcome !== undefined && { outcome: head.outcome }),
-    body: match[2].trim(),
+    body: trimBody(match[2]),
   };
 }
 
@@ -180,7 +183,7 @@ const commands = {
         throw new MailError(`thread ${thread} reached ${config.maxThread} messages, finish or park the task`);
       }
     }
-    const body = readFileSync(0, 'utf8').trim();
+    const body = trimBody(readFileSync(0, 'utf8'));
     const text = `---\nto: ${to}\ntype: ${type}\nthread: ${thread}\nsubject: ${subject}\n${outcome ? `outcome: ${outcome}\n` : ''}---\n${body}\n`;
     if (Buffer.byteLength(text) > MAX_BYTES) throw new MailError(`message is larger than ${MAX_BYTES} bytes`);
     if (hasSecret(text)) throw new MailError('message looks like it contains a secret');

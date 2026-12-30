@@ -12,6 +12,7 @@ import { parseArgs } from 'node:util';
 import { askClaude } from './lib/claude.mjs';
 import { LIMIT_SUBJECT, dayBudget, limitMessage } from './lib/day-budget.mjs';
 import { hasSecret, writeAtomic } from './lib/files.mjs';
+import { inspectCommits, newCommits, newMerges, readCommit } from './lib/keep-commits.mjs';
 import { OUTBOX_DEFAULTS, collect, inspect, meetingPoint, unpack } from './lib/outbox.mjs';
 import { DIFF, baseRef, fence, findForbidden, git, loadConfig, mail, mustGit, oneLine, sleep, stopOnSignal } from './lib/proc.mjs';
 import { textProblem } from './lib/public-text.mjs';
@@ -58,7 +59,9 @@ const VERDICT_SCHEMA = {
 };
 
 // "isPrivate" comes from GitHub by way of the publisher, never from the change.
-function buildPrompt(config, note, diff, isPrivate) {
+// "commits" are those that go out as they are, and "byHand" what was changed by hand in merges. "unshown" holds
+// the ids of merges for which git can't show that.
+function buildPrompt(config, note, diff, isPrivate, commits, { byHand, unshown }) {
   const { code, wrap } = fence();
   return [
     `Review a change for a ${isPrivate ? 'private' : 'public'} repository. Another agent wrote it and no person will read it before it is published and merged, so you are the last check. The changed files are in the current folder.`,
@@ -84,11 +87,22 @@ function buildPrompt(config, note, diff, isPrivate) {
     note.forPerson === undefined
       ? `This change was handed over by an older version that has no field for what a person still has to do. That it is missing, or that the work notes name such a thing, is no reason to refuse.`
       : `for-person is private too. It says what a person still has to do before the task is finished, such as a patch for a file the builder may not change, a setting, a key or a trial that needs another machine. It is a blocking finding when something of that kind is missing there, or when something there does not belong there, such as a wish or an idea. Don't quote it either.`,
+    note.keepCommits
+      ? `The commits of this change are published as they are, also those that somebody else made. So read every commit between the tags "commit", with its author, its text and its own difference, and not only the difference at the end. Each rule above holds for each commit and its text too, also for something that a later commit takes out again. That a commit has another author is no reason to refuse.`
+      : '',
+    byHand.length
+      ? `The branch holds merges that differ from what git makes of their two sides, such as conflicts solved by hand. What differs is between the tags "solved-by-hand". Check that each one keeps what both sides wanted and adds nothing else.`
+      : '',
+    unshown.length
+      ? `The branch holds merges of more than two branches at once: ${unshown.join(', ')}. What was changed by hand in them can't be shown on its own. The difference at the end holds it too, so look there for anything that such a merge added or lost.`
+      : '',
     wrap('title', note.title),
     wrap('public-text', note.publicText),
     wrap('work-notes', note.workNotes),
     note.forPerson === undefined ? '' : wrap('for-person', note.forPerson),
     wrap('diff', diff),
+    ...commits.map(({ commit, text, isMerge, diff: own }) => wrap('commit', isMerge ? `${text}\n\n(a merge)` : `${text}\n\n${own}`, ` id="${commit}"`)),
+    ...byHand.map(({ commit, diff: own }) => wrap('solved-by-hand', own, ` commit="${commit}"`)),
   ].filter(Boolean).join('\n\n');
 }
 
@@ -99,8 +113,8 @@ function asText(answer) {
 
 const plainPath = (file) => `/${file.replace(/\/$/, '')}/`.normalize('NFKC').toLowerCase();
 
-function chooseReviewModel(config, sha, start, lines) {
-  if (!config.smallModel || lines > config.smallDiffLines) return { model: config.model, effort: config.effort };
+function chooseReviewModel(config, sha, start, lines, keepCommits) {
+  if (!config.smallModel || keepCommits || lines > config.smallDiffLines) return { model: config.model, effort: config.effort };
   const changed = mustGit(config.repo, [...DIFF, '--name-only', '--no-renames', '-z', start, sha, '--']).split('\0').filter(Boolean);
   const sensitive = [...config.protectedPaths, ...config.escalatePaths];
   const needsFull = changed.some((file) => sensitive.some((part) => plainPath(file).includes(plainPath(part))));
@@ -121,16 +135,20 @@ async function review(config, day, note, bundle, isPrivate) {
   const main = mustGit(config.repo, ['rev-parse', '--verify', baseRef(config)]);
   const problem = inspect(config, note, sha);
   // The text first costs nothing: a review of a text that can't be published would be paid for twice.
-  const unfit = problem || textProblem(note);
+  const unfit = problem || (note.keepCommits && inspectCommits(config, sha)) || textProblem(note);
   if (unfit) return { approve: false, text: `The change can't be published because ${unfit}.` };
   const start = meetingPoint(config, sha);
   const diff = mustGit(config.repo, [...DIFF, start, sha, '--']);
-  const lines = diff.split('\n').filter((line) => /^[+-]/.test(line)).length;
+  const commits = note.keepCommits ? newCommits(config, sha).map((commit) => readCommit(config, commit)) : [];
+  const merges = newMerges(config, sha);
+  // The same change can be in the difference at the end and in its commits, so the larger of the two counts.
+  const history = [...commits.flatMap(({ text, isMerge, diff: own }) => [text, isMerge ? '' : own]), ...merges.byHand.map(({ diff: own }) => own)].join('\n');
+  const lines = Math.max(...[diff, history].map((text) => text.split('\n').filter((line) => /^[+-]/.test(line)).length));
   if (lines > config.maxDiffLines) {
     return { approve: false, text: `The change has ${lines} changed lines. The limit for one review is ${config.maxDiffLines}. Split it into smaller tasks.` };
   }
 
-  const kb = Math.ceil(Buffer.byteLength(diff) / 1024);
+  const kb = Math.ceil(Math.max(Buffer.byteLength(diff), Buffer.byteLength(history)) / 1024);
   if (kb > config.maxDiffKb) {
     return { approve: false, text: `The change is ${kb} KB. The limit for one review is ${config.maxDiffKb} KB. Split it into smaller tasks.` };
   }
@@ -148,10 +166,10 @@ async function review(config, day, note, bundle, isPrivate) {
   mustGit(config.repo, ['worktree', 'prune']);
   mustGit(config.repo, ['worktree', 'add', '--quiet', '--detach', tree, sha]);
   try {
-    const { model, effort } = chooseReviewModel(config, sha, start, lines);
+    const { model, effort } = chooseReviewModel(config, sha, start, lines, note.keepCommits);
     const result = await askClaude(config, {
       cwd: tree,
-      prompt: buildPrompt(config, note, diff, isPrivate),
+      prompt: buildPrompt(config, note, diff, isPrivate, commits, merges),
       budget: granted,
       spent: day.book,
       schema: VERDICT_SCHEMA,
@@ -174,7 +192,7 @@ async function review(config, day, note, bundle, isPrivate) {
     const text = asText(result.answer);
     const leak = hasSecret(text) || findForbidden(config.forbidden, { text });
     // The publisher sends out this commit only, and makes sure that GitHub merges from the same point.
-    return { approve, sha, start, main, text: leak ? 'The review text is held back because it quotes something private.' : text, costUsd: result.costUsd };
+    return { approve, sha, start, main, everyCommit: note.keepCommits, text: leak ? 'The review text is held back because it quotes something private.' : text, costUsd: result.costUsd };
   } finally {
     git(config.repo, ['worktree', 'remove', '--force', tree]);
   }

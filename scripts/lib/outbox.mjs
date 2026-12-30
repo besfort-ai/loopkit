@@ -50,7 +50,7 @@ export function collect(config, file, dir) {
   const bundle = join(dir, `${note.id}.bundle`);
   writeFileSync(bundle, data);
   return {
-    note: { id: note.id, thread: note.thread, branch: `task/${note.thread}`, title: oneLine(note.title), publicText: string(note.publicText), workNotes: string(note.workNotes), forPerson },
+    note: { id: note.id, thread: note.thread, branch: `task/${note.thread}`, title: oneLine(note.title), publicText: string(note.publicText), workNotes: string(note.workNotes), forPerson, keepCommits: note.keepCommits === true },
     digest: createHash('sha256').update(createHash('sha256').update(raw).digest()).update(data).digest('hex'),
     bundle,
   };
@@ -111,7 +111,7 @@ export const isOutdated = (config, sha, { start, main }) => mainChanged(config, 
 
 // Some file systems treat other spellings of a name as the same file.
 const plain = (path) => `/${path.replace(/\/$/, '')}/`.normalize('NFKC').toLowerCase();
-const isProtected = (config, file) => config.protectedPaths.some((name) => plain(file).includes(plain(name)));
+export const isProtected =(config, file) => config.protectedPaths.some((name) => plain(file).includes(plain(name)));
 
 // Whether one of these names or patterns fits. They count in every folder. * stands for any text within one name
 // and ** for any folders. A slash or "./" in front changes nothing, so that such a name can't miss without a word.
@@ -122,7 +122,7 @@ export function matchesPath(names, file) {
   return names.some((name) => new RegExp(pattern(name), 's').test(plain(file)));
 }
 
-const SKIPS_TESTS = /\[(skip ci|ci skip|no ci|skip actions|actions skip)\]|^skip-checks:/im;
+export const SKIPS_TESTS =/\[(skip ci|ci skip|no ci|skip actions|actions skip)\]|^skip-checks:/im;
 
 // Returns why this change may not become public, or an empty string.
 export function inspect(config, note, sha) {
