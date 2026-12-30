@@ -1899,3 +1899,28 @@ test('two runners on one clone delete only the branches of their own tasks', asy
   assert.deepEqual(branches(s), [again.name]);
   assert.ok(relay.name !== again.name);
 });
+
+test('loop-run rejects oversized diffs before handing over to outbox', (t) => {
+  const s = setup(t, [
+    { write: { 'new.txt': 'line\n'.repeat(25) }, out: done('Too big') },
+    { write: { 'new.txt': 'line\n'.repeat(2) }, out: done('Trimmed') },
+  ], { maxDiffLines: 10 });
+  const { id: task } = s.send();
+  const res = s.run();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.calls().length, 2);
+  assert.match(s.calls()[1].prompt, /above the limit of 10/);
+  const note = noteOf(s, task);
+  assert.equal(note.title, 'Trimmed');
+});
+
+test('loop-run records passing checks in the outbox note', (t) => {
+  const s = setup(t, [
+    { write: { 'ok.txt': 'ok\n' }, out: done('Add ok') },
+  ], { checks: ['true'] });
+  const { id: task } = s.send();
+  const res = s.run();
+  assert.equal(res.status, 0, res.stderr);
+  const note = noteOf(s, task);
+  assert.match(note.checkSummary, /Passed checks \(1\): true/);
+});

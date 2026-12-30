@@ -13,7 +13,7 @@ import { askClaude } from './lib/claude.mjs';
 import { LIMIT_SUBJECT, dayBudget, limitMessage } from './lib/day-budget.mjs';
 import { hasSecret, writeAtomic } from './lib/files.mjs';
 import { inspectCommits, newCommits, newMerges, readCommit } from './lib/keep-commits.mjs';
-import { OUTBOX_DEFAULTS, collect, inspect, meetingPoint, unpack } from './lib/outbox.mjs';
+import { OUTBOX_DEFAULTS, changedLineCount, collect, inspect, meetingPoint, readRegular, unpack } from './lib/outbox.mjs';
 import { DIFF, baseRef, fence, findForbidden, git, loadConfig, mail, mustGit, oneLine, sleep, stopOnSignal } from './lib/proc.mjs';
 import { textProblem } from './lib/public-text.mjs';
 import { readVisibility } from './lib/visibility.mjs';
@@ -33,6 +33,7 @@ const DEFAULTS = {
   reviewMinutes: 30,
   networkMinutes: 10,
   maxDiffLines: 1500,
+  fixGraceLines: 250,
   maxDiffKb: 300,
   pollSeconds: 60,
   stopSeconds: 10,
@@ -100,6 +101,10 @@ function buildPrompt(config, note, diff, isPrivate, commits, { byHand, unshown }
     wrap('public-text', note.publicText),
     wrap('work-notes', note.workNotes),
     note.forPerson === undefined ? '' : wrap('for-person', note.forPerson),
+    note.checkSummary
+      ? `The builder's runner reported that its configured checks passed before handing over this change. This does not replace your review, and is only context so you know whether the suite ran.`
+      : '',
+    note.checkSummary ? wrap('builder-checks', note.checkSummary) : '',
     wrap('diff', diff),
     ...commits.map(({ commit, text, isMerge, diff: own }) => wrap('commit', isMerge ? `${text}\n\n(a merge)` : `${text}\n\n${own}`, ` id="${commit}"`)),
     ...byHand.map(({ commit, diff: own }) => wrap('solved-by-hand', own, ` commit="${commit}"`)),
@@ -130,6 +135,31 @@ function checkDay(config, day, id) {
   return day.check(id, config.maxReviewUsd);
 }
 
+// Returns true when this thread already has a prior verdict recorded by the reviewer.
+// Reading from the reviewer-owned verdicts directory prevents a builder from spoofing a follow-up round.
+function isFollowUpRound(config, note) {
+  if (!existsSync(config.verdicts)) return false;
+  const priorIds = new Set(readdirSync(config.verdicts).filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -5)));
+  for (const id of priorIds) {
+    if (id >= note.id) continue;
+    try {
+      const prev = JSON.parse(readFileSync(join(config.verdicts, `${id}.json`), 'utf8'));
+      if (prev.thread === note.thread) return true;
+    } catch { /* ignore unreadable verdict */ }
+  }
+  if (!existsSync(config.outbox)) return false;
+  for (const file of readdirSync(config.outbox)) {
+    if (!file.endsWith('.json')) continue;
+    const id = file.slice(0, -5);
+    if (id >= note.id || !priorIds.has(id)) continue;
+    try {
+      const other = JSON.parse(readRegular(join(config.outbox, file), 64 * 1024));
+      if (other?.thread === note.thread) return true;
+    } catch { /* ignore unreadable note */ }
+  }
+  return false;
+}
+
 async function review(config, day, note, bundle, isPrivate) {
   const sha = await unpack(config, note, bundle);
   const main = mustGit(config.repo, ['rev-parse', '--verify', baseRef(config)]);
@@ -143,9 +173,12 @@ async function review(config, day, note, bundle, isPrivate) {
   const merges = newMerges(config, sha);
   // The same change can be in the difference at the end and in its commits, so the larger of the two counts.
   const history = [...commits.flatMap(({ text, isMerge, diff: own }) => [text, isMerge ? '' : own]), ...merges.byHand.map(({ diff: own }) => own)].join('\n');
-  const lines = Math.max(...[diff, history].map((text) => text.split('\n').filter((line) => /^[+-]/.test(line)).length));
-  if (lines > config.maxDiffLines) {
-    return { approve: false, text: `The change has ${lines} changed lines. The limit for one review is ${config.maxDiffLines}. Split it into smaller tasks.` };
+  const lines = Math.max(...[diff, history].map(changedLineCount));
+  const followUp = config.fixGraceLines > 0 && isFollowUpRound(config, note);
+  const maxLines = config.maxDiffLines + (followUp ? config.fixGraceLines : 0);
+  if (lines > maxLines) {
+    const graceNote = followUp ? ` (including ${config.fixGraceLines} grace lines for follow-up fixes)` : '';
+    return { approve: false, text: `The change has ${lines} changed lines. The limit for one review is ${maxLines}${graceNote}. Split it into smaller tasks.` };
   }
 
   const kb = Math.ceil(Math.max(Buffer.byteLength(diff), Buffer.byteLength(history)) / 1024);
@@ -223,7 +256,7 @@ async function pass(config, day, seen) {
         if (visibility.problem) console.error(`${new Date().toISOString()} ${note.id} ${visibility.problem}`);
         const verdict = await review(config, day, note, bundle, visibility.private);
         if (!verdict) continue;
-        writeAtomic(path, JSON.stringify({ digest, at: new Date().toISOString(), private: visibility.private, ...verdict }, null, 2) + '\n');
+        writeAtomic(path, JSON.stringify({ digest, thread: note.thread, at: new Date().toISOString(), private: visibility.private, ...verdict }, null, 2) + '\n');
         console.log(`${new Date().toISOString()} ${note.id} ${verdict.approve ? 'approved' : 'refused'} USD ${(verdict.costUsd ?? 0).toFixed(4)}`);
       } finally {
         rmSync(bundle, { force: true });

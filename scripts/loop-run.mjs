@@ -17,6 +17,7 @@ import { isDiskFull, lowDisk, wrote } from './lib/disk.mjs';
 import { ID, hasSecret, writeAtomic } from './lib/files.mjs';
 import { asksToKeepCommits } from './lib/keep-commits.mjs';
 import { branchCleaner } from './lib/old-branches.mjs';
+import { changedLineCount } from './lib/outbox.mjs';
 import { DIFF, Unavailable, baseRef, cleanEnv, fence, findForbidden, fitReport, git, loadConfig, mail, mustGit, mustNetworkGit, networkGit, oneLine, run, sleep, stopOnSignal } from './lib/proc.mjs';
 import { MAX_PUBLIC_TEXT, textProblem } from './lib/public-text.mjs';
 import { SECRET, cleanSandboxStubs, commitSafe, continueFrom, keepWork, stagedHasSecret } from './lib/unfinished.mjs';
@@ -35,6 +36,8 @@ const DEFAULTS = {
   escalatePattern: '',
   maxTaskUsd: 5,
   maxAttempts: 3,
+  maxDiffLines: 1500,
+  fixGraceLines: 250,
   taskMinutes: 120,
   checkMinutes: 30,
   networkMinutes: 10,
@@ -188,7 +191,7 @@ function noteFailure(config, thread, state, command, why, output) {
 // A check failed for lack of space. That says nothing about the work, so it runs again later.
 class DiskFull extends Error {}
 
-async function runChecks(config, tree, thread, state, result) {
+async function runChecks(config, tree, thread, state, result, round = 1) {
   const cwd = tree.path;
   cleanSandboxStubs(tree);
   mustGit(cwd, ['add', '--all']);
@@ -199,6 +202,14 @@ async function runChecks(config, tree, thread, state, result) {
   const unchanged = !isMerging(cwd) && git(cwd, ['diff', '--cached', '--quiet', '--merge-base', baseRef(config)]).ok && mustGit(cwd, ['rev-list', '--count', `${baseRef(config)}..HEAD`]) === '0';
   const unfit = !unchanged && textProblem(result);
   if (unfit) return `The change can't be published because ${unfit}. What is not for the commit and the pull request belongs in workNotes.`;
+  // Reject oversized diffs before running checks or handing over, so the builder trims within its own attempt.
+  if (!unchanged && config.maxDiffLines > 0) {
+    const limit = config.maxDiffLines + (round > 1 ? config.fixGraceLines : 0);
+    const lines = changedLineCount(added);
+    if (lines > limit) {
+      return `The change has ${lines} changed lines, above the limit of ${limit}. Trim or split it into a smaller change before handing it over.`;
+    }
+  }
   // What an earlier check left is out of date now.
   rmSync(checkLog(config, thread), { force: true });
   delete state.logNote;
@@ -219,10 +230,13 @@ async function runChecks(config, tree, thread, state, result) {
 
 // Returns a reason when the work must not leave this machine, and null when there is no commit to hand over.
 // "keepCommits" only asks the reviewer to read every commit. How it is merged, the publisher reads from the task itself.
-function handOver(config, msg, tree, result, keepCommits) {
+function handOver(config, msg, tree, result, keepCommits, passedChecks = []) {
   const range = `${baseRef(config)}..refs/heads/${tree.branch}`;
   if (mustGit(tree.path, ['rev-list', '--count', range]) === '0') return null;
-  if (hasSecret(`${mustGit(tree.path, [...DIFF, '--unified=0', '--merge-base', baseRef(config), 'HEAD'])}\n${result.title}\n${fullText(result)}`)) {
+  const checkSummary = passedChecks.length
+    ? shorten(`Passed checks (${passedChecks.length}): ${passedChecks.join(' ; ')}`, 2000)
+    : '';
+  if (hasSecret(`${mustGit(tree.path, [...DIFF, '--unified=0', '--merge-base', baseRef(config), 'HEAD'])}\n${result.title}\n${fullText(result)}\n${checkSummary}`)) {
     return 'the change contains something that looks like a secret';
   }
   mkdirSync(config.outbox, { recursive: true });
@@ -231,7 +245,18 @@ function handOver(config, msg, tree, result, keepCommits) {
   renameSync(`${bundle}.tmp`, bundle);
   // The publisher looks for the .json, so it is written last.
   const { title, workNotes, forPerson } = result;
-  const note = { id: msg.id, thread: msg.thread, branch: tree.branch, base: config.base, title, publicText: result.publicText.trim(), workNotes, forPerson, ...(keepCommits && { keepCommits }) };
+  const note = {
+    id: msg.id,
+    thread: msg.thread,
+    branch: tree.branch,
+    base: config.base,
+    title,
+    publicText: result.publicText.trim(),
+    workNotes,
+    forPerson,
+    ...(keepCommits && { keepCommits }),
+    ...(checkSummary && { checkSummary }),
+  };
   writeAtomic(join(config.outbox, `${msg.id}.json`), JSON.stringify(note, null, 2) + '\n');
   return '';
 }
@@ -402,6 +427,7 @@ async function handle(config, day, msg) {
     }
     let result;
     let keepCommits = false;
+    let round = 1;
     for (;;) {
       const budget = config.maxTaskUsd - state.costUsd;
       if (budget < 0.01) result = { kind: 'over-budget', costUsd: 0 };
@@ -420,6 +446,7 @@ async function handle(config, day, msg) {
         }
         const granted = Math.min(budget, day.left());
         const history = mail(config, ['thread', msg.id]).filter((m) => m.id <= msg.id);
+        round = history.filter((m) => m.type === 'task').length || 1;
         const visibility = readVisibility(config);
         if (visibility.problem) console.error(`${new Date().toISOString()} ${msg.id} ${visibility.problem}`);
         keepCommits = asksToKeepCommits(history, config.agent);
@@ -476,7 +503,7 @@ async function handle(config, day, msg) {
       for (let full; ; ) {
         await waitForSpace(true, full);
         try {
-          state.lastFailure = await runChecks(config, tree, msg.thread, state, result);
+          state.lastFailure = await runChecks(config, tree, msg.thread, state, result, round);
           break;
         } catch (err) {
           if (!(err instanceof DiskFull)) throw err;
@@ -491,7 +518,7 @@ async function handle(config, day, msg) {
           return end('parked', 'Parked: the change contains something that looks like a secret', result.title);
         }
         commitAll(tree, result.title);
-        const refused = handOver(config, msg, tree, result, keepCommits);
+        const refused = handOver(config, msg, tree, result, keepCommits, config.checks);
         if (refused) return end('parked', `Parked: ${refused}`, result.title);
         const outcome = refused !== null ? 'built' : result.forPerson ? 'needs-person' : 'unchanged';
         // Without a change the public text has no limit, so it may be too long for the mailbox. With one, every text
