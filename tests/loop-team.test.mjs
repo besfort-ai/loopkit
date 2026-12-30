@@ -270,6 +270,44 @@ test('work that somebody else did is refused and noted', async (t) => {
   assert.deepEqual(s.team().reviews, {});
 });
 
+test('a change whose note names another thread is refused, so nobody who worked on its task reviews it', async (t) => {
+  const s = setup(t, { app: [build()], second: [build('better\n')] }, { reviewers: ['app', 'rev'] });
+  s.know('app', { week: 90 });
+  s.know('second', { week: 10 });
+  s.know('rev', { week: 5 });
+  const elsewhere = s.task('Something else');
+  s.mail(['claim', elsewhere, '--as', 'second']);
+  s.mail(['finish', elsewhere, '--as', 'second', '--state', 'done']);
+  const first = s.task();
+  s.give();
+  s.build('app');
+  const { id } = s.mail(['send', '--as', 'github', '--to', 'app', '--type', 'task', '--re', first, '--subject', 'Fix it'], 'Please.');
+  s.mail(['claim', id, '--as', 'second']);
+  s.mail(['finish', id, '--as', 'second', '--state', 'done']);
+  // Only the fix is left to review.
+  s.write(`state/handled/${first}.json`, { outcome: 'sent back' });
+  mkdirSync(s.at('second', 'outbox'), { recursive: true });
+  writeFileSync(s.at('second', 'outbox', `${id}.bundle`), readFileSync(s.at('app', 'outbox', `${first}.bundle`)));
+  const handOver = (thread) => s.write(`second/outbox/${id}.json`, { ...s.read(`app/outbox/${first}.json`), id, thread });
+
+  // The thread of another task, the id of the fix itself, and one that the mailbox doesn't know.
+  for (const thread of [elsewhere, id, '20260101T000000000Z-0123abcd']) {
+    handOver(thread);
+    const log = s.giveReview();
+    assert.match(log, new RegExp(`${id} refused what second handed over, because its note names another thread than the task`));
+    assert.doesNotMatch(log, new RegExp(`loop-publish: ${id}`), 'refused, and no trouble in each round');
+    assert.deepEqual(s.team().reviews, {});
+    s.review('app');
+    assert.equal(s.calls('app').length, 1, 'only its own build');
+    assert.ok(!existsSync(s.at('state', 'handled', `${id}.json`)));
+    assert.equal(s.git('origin', 'branch', '--list', 'task/*'), '', 'nothing is published');
+  }
+
+  handOver(first);
+  s.giveReview();
+  assert.equal(s.team().reviews[id].agent, 'rev', 'with the right thread the other reviewer gets it');
+});
+
 test('a review waits when everybody left is at the limit or wrote the change, and nobody left is said once', async (t) => {
   const s = setup(t, { app: [build()], second: [refuse()] }, { reviewers: ['app', 'second'] });
   const id = s.task();

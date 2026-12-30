@@ -180,6 +180,7 @@ export function teamRound(config, isHandled) {
   const folders = Object.fromEntries(config.reviewers.map(({ agent, verdicts }) => [agent, verdicts]));
   const save = () => writeAtomic(path, JSON.stringify({ reviewers: folders, reviews, told, build, takeovers }, null, 2) + '\n');
   save();
+  const threadOf = (id) => messages.find((msg) => msg.id === id)?.thread;
   const canBuild = (msg, { agent }) => mayBuild(messages, msg, agent, Object.keys(folders));
 
   return {
@@ -219,11 +220,19 @@ export function teamRound(config, isHandled) {
       return isAuthor;
     },
 
+    // Whether the note names the thread that its task has in the mailbox. Another one would hide who worked on it.
+    hasThread(note, agent) {
+      const isRight = threadOf(note.id) === note.thread;
+      if (!isRight) sayOnce(`${note.id} refused what ${agent} handed over, because its note names another thread than the task`);
+      return isRight;
+    },
+
     // Returns whose verdict counts ("verdicts" is the folder), and for whom the review waits. "nobody" is called once
     // when all reviewers wrote a part of the change. "hasVerdict" says whether a folder holds one for this version.
     // With "gaveUp", which says why, the change is parked.
     review(note, digest, { agent: author, outbox }, nobody, hasVerdict) {
-      const writers = new Set([author, ...writersOf(messages, note.thread, config.builder)]);
+      const thread = threadOf(note.id);
+      const writers = new Set([author, ...writersOf(messages, thread, config.builder)]);
       const allowed = reviewers.filter((card) => !writers.has(card.agent));
       if (!allowed.length) {
         if (!told.includes(note.id)) {
@@ -252,7 +261,7 @@ export function teamRound(config, isHandled) {
         card ??= pick(allowed);
         if (!card) return { waits: `review of ${note.id} for ${describeWait(allowed)}` };
         // A correction may be a little larger. A reviewer that didn't have the thread before can't know that it is one.
-        const followUp = messages.some((msg) => msg.thread === note.thread && msg.id < note.id && isHandled(msg.id));
+        const followUp = messages.some((msg) => msg.thread === thread && msg.id < note.id && isHandled(msg.id));
         reviews[note.id] = { agent: card.agent, digest, outbox, followUp, ...(prior.length && { prior }) };
         save();
       }
