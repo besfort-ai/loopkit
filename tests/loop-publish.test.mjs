@@ -2846,3 +2846,41 @@ for (const [name, config] of [['loop-review.mjs', 'review.json'], ['loop-publish
     await program.stop();
   });
 }
+
+test('follow-up round gets fixGraceLines buffer in loop-review', async (t) => {
+  const s = await setup(t, { maxDiffLines: 10, fixGraceLines: 25 });
+  // First round with > 10 changed lines is refused without calling the model.
+  s.handOver({ 'big.txt': 'a\n'.repeat(15) });
+  await s.review();
+  const first = JSON.parse(readFileSync(s.at('verdicts', `${s.id}.json`), 'utf8'));
+  assert.equal(first.approve, false);
+  assert.equal(first.thread, s.id);
+  assert.match(first.text, /limit for one review is 10\./);
+
+  // Follow-up note on the same thread within maxDiffLines + fixGraceLines is allowed through to review.
+  const fix = s.mail(['send', '--as', 'lead', '--to', 'relay', '--type', 'task', '--subject', 'Fix', '--re', s.id], 'Trim slightly.').id;
+  s.handOver({ 'big.txt': 'a\n'.repeat(15) }, { note: fix });
+  const notePath = s.at('outbox', `${fix}.json`);
+  const noteData = JSON.parse(readFileSync(notePath, 'utf8'));
+  writeFileSync(notePath, JSON.stringify({ ...noteData, checkSummary: 'Passed checks (1): node --test' }, null, 2) + '\n');
+  s.claude(yes);
+  await s.review();
+  const second = JSON.parse(readFileSync(s.at('verdicts', `${fix}.json`), 'utf8'));
+  assert.equal(second.approve, true);
+  assert.equal(second.thread, s.id);
+  const { prompt } = JSON.parse(readFileSync(s.at('review-call.json'), 'utf8'));
+  assert.match(prompt, /<builder-checks-/);
+  assert.match(prompt, /Passed checks \(1\): node --test/);
+});
+
+test('follow-up round exceeding maxDiffLines + fixGraceLines is still refused', async (t) => {
+  const s = await setup(t, { maxDiffLines: 10, fixGraceLines: 5 });
+  s.handOver({ 'big.txt': 'a\n'.repeat(12) });
+  await s.review();
+  const fix = s.mail(['send', '--as', 'lead', '--to', 'relay', '--type', 'task', '--subject', 'Fix', '--re', s.id], 'Still too big.').id;
+  s.handOver({ 'big.txt': 'a\n'.repeat(20) }, { note: fix });
+  await s.review();
+  const second = JSON.parse(readFileSync(s.at('verdicts', `${fix}.json`), 'utf8'));
+  assert.equal(second.approve, false);
+  assert.match(second.text, /limit for one review is 15 \(including 5 grace lines for follow-up fixes\)/);
+});

@@ -105,7 +105,8 @@ function setup(t, plan, extra = {}) {
       await new Promise((over) => setTimeout(over, 20));
     }
   };
-  const calls = () => (existsSync(join(dir, 'calls.jsonl')) ? readFileSync(join(dir, 'calls.jsonl'), 'utf8').trim().split('\n').map(JSON.parse) : []);
+  // Only whole lines: the file can be there before its text is. The last part is what follows the last line break.
+  const calls = () => (existsSync(join(dir, 'calls.jsonl')) ? readFileSync(join(dir, 'calls.jsonl'), 'utf8').split('\n').slice(0, -1).map((line) => JSON.parse(line)) : []);
   const relay = () => mail(['status']).agents.relay;
   const reports = () => mail(['inbox', '--as', 'lead']).messages;
   return { dir, git, mail, send, run, start, until, calls, relay, reports };
@@ -2014,4 +2015,29 @@ test('after the task the state is idle and stays it, with a new time', async (t)
   await repeated(s, 'idle', /^$/);
   runner.kill('SIGTERM');
   assert.equal((await runner.ended).code, 0);
+});
+
+test('loop-run rejects oversized diffs before handing over to outbox', (t) => {
+  const s = setup(t, [
+    { write: { 'new.txt': 'line\n'.repeat(25) }, out: done('Too big') },
+    { write: { 'new.txt': 'line\n'.repeat(2) }, out: done('Trimmed') },
+  ], { maxDiffLines: 10 });
+  const { id: task } = s.send();
+  const res = s.run();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.calls().length, 2);
+  assert.match(s.calls()[1].prompt, /above the limit of 10/);
+  const note = noteOf(s, task);
+  assert.equal(note.title, 'Trimmed');
+});
+
+test('loop-run records passing checks in the outbox note', (t) => {
+  const s = setup(t, [
+    { write: { 'ok.txt': 'ok\n' }, out: done('Add ok') },
+  ], { checks: ['true'] });
+  const { id: task } = s.send();
+  const res = s.run();
+  assert.equal(res.status, 0, res.stderr);
+  const note = noteOf(s, task);
+  assert.match(note.checkSummary, /Passed checks \(1\): true/);
 });

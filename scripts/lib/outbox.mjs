@@ -45,12 +45,23 @@ export function collect(config, file, dir) {
   const string = (text) => (typeof text === 'string' ? text.trim() : '');
   // Without the field the note is from before it existed. That stays undefined, so that the reviewer can be told.
   const forPerson = note.forPerson === undefined ? undefined : string(note.forPerson);
+  const checkSummary = string(note.checkSummary).slice(0, 2000);
   const data = readRegular(join(config.outbox, `${note.id}.bundle`), MAX_BUNDLE);
   mkdirSync(dir, { recursive: true });
   const bundle = join(dir, `${note.id}.bundle`);
   writeFileSync(bundle, data);
   return {
-    note: { id: note.id, thread: note.thread, branch: `task/${note.thread}`, title: oneLine(note.title), publicText: string(note.publicText), workNotes: string(note.workNotes), forPerson, keepCommits: note.keepCommits === true },
+    note: {
+      id: note.id,
+      thread: note.thread,
+      branch: `task/${note.thread}`,
+      title: oneLine(note.title),
+      publicText: string(note.publicText),
+      workNotes: string(note.workNotes),
+      forPerson,
+      keepCommits: note.keepCommits === true,
+      ...(checkSummary && { checkSummary }),
+    },
     digest: createHash('sha256').update(createHash('sha256').update(raw).digest()).update(data).digest('hex'),
     bundle,
   };
@@ -123,6 +134,9 @@ export function matchesPath(names, file) {
 }
 
 export const SKIPS_TESTS =/\[(skip ci|ci skip|no ci|skip actions|actions skip)\]|^skip-checks:/im;
+
+// Counts added and removed lines in a unified diff (matching loop-review's limit check).
+export const changedLineCount = (diff) => diff.split('\n').filter((line) => /^[+-]/.test(line)).length;
 
 // Returns why this change may not become public, or an empty string.
 export function inspect(config, note, sha) {
