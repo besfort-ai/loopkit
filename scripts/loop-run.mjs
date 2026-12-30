@@ -10,6 +10,7 @@
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs, stripVTControlCharacters } from 'node:util';
+import { showProgram, whileRunning } from './lib/account.mjs';
 import { beat } from './lib/beat.mjs';
 import { failureText } from './lib/check-output.mjs';
 import { askClaude } from './lib/claude.mjs';
@@ -21,6 +22,7 @@ import { branchCleaner } from './lib/old-branches.mjs';
 import { changedLineCount } from './lib/outbox.mjs';
 import { DIFF, Unavailable, baseRef, cleanEnv, fence, findForbidden, fitReport, git, loadConfig, mail, mustGit, mustNetworkGit, networkGit, oneLine, run, sleep, stopOnSignal } from './lib/proc.mjs';
 import { MAX_PUBLIC_TEXT, textProblem } from './lib/public-text.mjs';
+import { byUrgency, givenBuild, wantedBuild, writeCard } from './lib/team.mjs';
 import { SECRET, cleanSandboxStubs, commitSafe, continueFrom, keepWork, stagedHasSecret } from './lib/unfinished.mjs';
 import { readVisibility } from './lib/visibility.mjs';
 
@@ -448,7 +450,7 @@ async function handle(config, day, msg) {
         round = history.filter((m) => m.type === 'task').length || 1;
         const visibility = readVisibility(config);
         if (visibility.problem) console.error(`${new Date().toISOString()} ${msg.id} ${visibility.problem}`);
-        keepCommits = asksToKeepCommits(history, config.agent);
+        keepCommits = asksToKeepCommits(history, msg.to);
         const prompt = buildPrompt(config, msg, history, tree, state.lastFailure, draft.note, visibility.private, keepCommits);
         const { model, effort } = chooseModel(config, msg, history, attempt);
         result = await askClaude(config, {
@@ -538,6 +540,7 @@ async function handle(config, day, msg) {
 }
 
 // "full" says that the disk has too little room. Then nothing is written, and the notes are marked as read later.
+// "wants" is a task that this agent would begin, when it shares the tasks with others. The publisher gives it out.
 function nextMessage(config, full) {
   const inbox = mail(config, ['inbox']);
   for (const msg of inbox.messages) {
@@ -546,9 +549,14 @@ function nextMessage(config, full) {
     mail(config, ['claim', msg.id, ...(msg.state === 'claimed' ? ['--resume'] : [])]);
     mail(config, ['finish', msg.id, '--state', 'done', '--note', 'read']);
   }
+  config.shares = inbox.shares;
   if (inbox.stopped) return { stopped: true };
-  const work = inbox.messages.filter((m) => m.type === 'task' || m.type === 'question');
-  return { msg: work.find((m) => m.state === 'claimed') ?? work[0] };
+  const work = inbox.messages.filter((m) => m.type === 'task' || m.type === 'question').sort(byUrgency);
+  const begun = work.find((m) => m.state === 'claimed');
+  if (begun || !config.shares) return { msg: begun ?? work[0] };
+  const given = givenBuild(config);
+  const msg = work.find((m) => !m.shared || m.id === given);
+  return msg || !work.length ? { msg } : { wants: wantedBuild(config, work[0].to, (want) => showProgram({ want: want ?? null })) };
 }
 
 function isAlive(pid) {
@@ -612,30 +620,48 @@ async function main() {
   // Removing old branches can take a while, and comes before the first look at a task.
   beat(config, 'working', 'Starting');
   const removeOldBranches = branchCleaner(config, { fetch: fetchBranches, drop: dropWorktree });
+  // For the publisher, when several agents share the tasks. Also while a task runs, or it would take this agent for
+  // gone. The next one follows soon, so one that fails is no reason to stop.
+  let wish;
+  const show = (wants) => {
+    wish = wants?.id;
+    if (!config.shares) return;
+    showProgram(wish ? {} : { want: null });
+    try {
+      writeCard(config.outbox, config.agent, { wants: wish });
+    } catch (err) {
+      console.error(`${new Date().toISOString()} the sign of life for the publisher can't be written: ${err.message}`);
+    }
+  };
+  setInterval(() => show(wish && { id: wish }), Math.min(config.pollSeconds, 55) * 1000).unref();
   for (;;) {
     const full = lowDisk(config);
-    const { stopped, msg } = nextMessage(config, full);
+    const { stopped, msg, wants } = nextMessage(config, full);
     // Here no task runs. A full disk and STOP leave everything as it is.
     if (!full && !stopped) await removeOldBranches();
+    const next = msg ?? wants;
     // Before the claim too, for the same reasons as the limit for the day below.
-    if (msg && full) {
-      console.error(`${new Date().toISOString()} ${msg.id} ${full}`);
+    if (next && full) {
+      show();
+      console.error(`${new Date().toISOString()} ${next.id} ${full}`);
       await waitFor(full);
       continue;
     }
     waitFor = waiter(config);
     // Before the claim, so that waiting is no attempt and STOP still keeps the task from starting.
-    const blocked = msg && checkDay(config, day);
+    const blocked = next && checkDay(config, day);
     if (blocked) {
+      show();
       await waitForMoney(config, blocked);
       continue;
     }
     if (msg) {
       beat(config, 'working', msg.subject);
-      const outcome = await handle(config, day, msg);
+      const outcome = await whileRunning(() => (show(), handle(config, day, msg)));
       console.log(`${new Date().toISOString()} ${outcome} ${msg.id} ${oneLine(msg.subject)}`);
     } else {
-      beat(config, stopped ? 'stopped' : 'idle');
+      show(wants);
+      beat(config, stopped ? 'stopped' : 'idle', wants ? `Ready for: ${wants.subject}` : '');
     }
     if (values.once) return;
     if (!msg) await sleep(config.pollSeconds);

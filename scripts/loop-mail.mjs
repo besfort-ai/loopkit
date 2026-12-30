@@ -5,7 +5,7 @@
 //   mail/<from>/<id>.md            messages, written once, never changed
 //   receipts/<agent>/<id>.json     what the receiver did with a message
 //   status/<agent>.json            heartbeat
-//   mail.json                      who exists, who may hand out tasks, limits
+//   mail.json                      who exists, who may hand out tasks, who shares tasks ("teams"), limits
 //   STOP                           while this file exists nobody may claim a task
 //
 // The sender is the folder a message sits in, never a field in its text. Give each agent its
@@ -22,6 +22,7 @@ const FINAL_STATES = ['done', 'parked'];
 const OUTCOMES = ['built', 'unchanged', 'merged', 'merged-needs-person', 'closed', 'waiting', 'needs-person', 'parked'];
 const NAME = /^[a-z][a-z0-9-]{0,31}$/;
 const MAX_BYTES = 64 * 1024;
+const isPriority = (value) => Number.isInteger(value) && value >= 0 && value <= 9;
 
 const EXIT = { usage: 1, refused: 2, taken: 3 };
 
@@ -44,7 +45,8 @@ function loadConfig(root) {
   if (!existsSync(path)) throw new MailError(`no mailbox in ${root} (run: loop-mail init)`, EXIT.usage);
   const config = JSON.parse(readRegular(path));
   const badAgents = !Array.isArray(config.agents) || !config.agents.every((a) => NAME.test(a));
-  if (badAgents || !Array.isArray(config.taskFrom)) throw new MailError('mail.json is invalid', EXIT.usage);
+  const isTeam = ([to, team]) => Array.isArray(team) && team.includes(to) && team.every((a) => config.agents.includes(a));
+  if (badAgents || !Array.isArray(config.taskFrom) || !Object.entries(config.teams ?? {}).every(isTeam)) throw new MailError('mail.json is invalid', EXIT.usage);
   return { maxThread: 8, staleMinutes: 30, ...config };
 }
 
@@ -67,6 +69,7 @@ function parseMessage(text, from, id) {
     thread: head.thread || id,
     subject: head.subject || '',
     ...(head.outcome !== undefined && { outcome: head.outcome }),
+    ...(head.priority !== undefined && { priority: Number(head.priority) }),
     body: trimBody(match[2]),
   };
 }
@@ -91,6 +94,7 @@ function readAll(root, config) {
           if (msg.type !== 'result') throw new MailError('only a result has an outcome');
           if (!OUTCOMES.includes(msg.outcome)) throw new MailError(`unknown outcome "${msg.outcome}"`);
         }
+        if (msg.priority !== undefined && (msg.type !== 'task' || !isPriority(msg.priority))) throw new MailError('only a task has a priority, from 0 to 9');
         if (msg.type === 'task' && !config.taskFrom.includes(from)) {
           throw new MailError(`${from} may not hand out tasks`);
         }
@@ -127,6 +131,22 @@ function readReceipt(root, agent, id) {
   return readState(receiptPath(root, agent, id), ['claimed', ...FINAL_STATES]);
 }
 
+// Who may work on a message: its receiver, and for a task or a question every agent that shares the work of it.
+// Which of them does it is decided outside of the mailbox. A message that one has claimed is closed to the others.
+const teamOf = (config, { to, type }) => (['task', 'question'].includes(type) ? config.teams?.[to] : undefined);
+const workersOf = (config, msg) => teamOf(config, msg) ?? [msg.to];
+
+// The receipt. With a team it has the name of its agent, and also one that has left the team counts. Otherwise all
+// that this agent has finished would be new again.
+function receiptOf(root, config, msg) {
+  if (!teamOf(config, msg)) return readReceipt(root, msg.to, msg.id);
+  for (const agent of config.agents) {
+    const receipt = readReceipt(root, agent, msg.id);
+    if (receipt) return { ...receipt, agent };
+  }
+  return null;
+}
+
 function requireAgent(config, agent) {
   if (!agent) throw new MailError('say who you are: --as <agent> or LOOPKIT_AGENT', EXIT.usage);
   if (!config.agents.includes(agent)) throw new MailError(`unknown agent "${agent}"`, EXIT.usage);
@@ -136,7 +156,7 @@ function requireAgent(config, agent) {
 function findFor(root, config, agent, id) {
   const msg = readAll(root, config).messages.find((m) => m.id === id);
   if (!msg) throw new MailError(`no message ${id}`, EXIT.usage);
-  if (msg.to !== agent) throw new MailError(`message ${id} is for ${msg.to}, not ${agent}`);
+  if (!workersOf(config, msg).includes(agent)) throw new MailError(`message ${id} is for ${msg.to}, not ${agent}`);
   return msg;
 }
 
@@ -173,18 +193,22 @@ const commands = {
     const now = new Date().toISOString().replace(/[-:.]/g, '');
     const id = `${now}-${randomBytes(4).toString('hex')}`;
     let thread = id;
+    let priority = opts.priority === undefined ? undefined : Number(opts.priority || NaN);
+    if (priority !== undefined && (type !== 'task' || !isPriority(priority))) throw new MailError('--priority is only for type task, from 0 to 9', EXIT.usage);
     if (opts.re) {
       const { messages } = readAll(root, config);
       const parent = messages.find((m) => m.id === opts.re);
       if (!parent) throw new MailError(`no message ${opts.re} to reply to`, EXIT.usage);
       thread = parent.thread;
+      // What is left to do on a task is as urgent as the task.
+      if (type === 'task') priority ??= parent.priority;
       // Two agents answering each other forever is the most expensive bug this folder can have.
       if (type !== 'result' && messages.filter((m) => m.thread === thread).length >= config.maxThread) {
         throw new MailError(`thread ${thread} reached ${config.maxThread} messages, finish or park the task`);
       }
     }
     const body = trimBody(readFileSync(0, 'utf8'));
-    const text = `---\nto: ${to}\ntype: ${type}\nthread: ${thread}\nsubject: ${subject}\n${outcome ? `outcome: ${outcome}\n` : ''}---\n${body}\n`;
+    const text = `---\nto: ${to}\ntype: ${type}\nthread: ${thread}\nsubject: ${subject}\n${outcome ? `outcome: ${outcome}\n` : ''}${priority === undefined ? '' : `priority: ${priority}\n`}---\n${body}\n`;
     if (Buffer.byteLength(text) > MAX_BYTES) throw new MailError(`message is larger than ${MAX_BYTES} bytes`);
     if (hasSecret(text)) throw new MailError('message looks like it contains a secret');
     writeAtomic(join(root, 'mail', from, `${id}.md`), text, { exclusive: true });
@@ -198,12 +222,14 @@ const commands = {
     const { messages, problems } = readAll(root, config);
     const open = [];
     for (const msg of messages) {
-      if (msg.to !== agent) continue;
-      const receipt = readReceipt(root, agent, msg.id);
-      if (receipt && FINAL_STATES.includes(receipt.state)) continue;
-      open.push({ ...msg, state: receipt?.state ?? 'new', attempts: receipt?.attempts ?? 0 });
+      const workers = workersOf(config, msg);
+      if (!workers.includes(agent)) continue;
+      const receipt = receiptOf(root, config, msg);
+      if (receipt && (FINAL_STATES.includes(receipt.state) || (receipt.agent ?? agent) !== agent)) continue;
+      open.push({ ...msg, ...(workers.length > 1 && { shared: true }), state: receipt?.state ?? 'new', attempts: receipt?.attempts ?? 0 });
     }
-    return { stopped: existsSync(join(root, 'STOP')), messages: open, problems };
+    const shares = Object.values(config.teams ?? {}).some((team) => team.length > 1 && team.includes(agent));
+    return { stopped: existsSync(join(root, 'STOP')), ...(shares && { shares }), messages: open, problems };
   },
 
   claim(root, opts, [id]) {
@@ -212,6 +238,8 @@ const commands = {
     const msg = findFor(root, config, agent, id);
     if (msg.type === 'task' && existsSync(join(root, 'STOP'))) throw new MailError('STOP is set, no new work');
     const old = readReceipt(root, agent, id);
+    const holder = receiptOf(root, config, msg)?.agent ?? agent;
+    if (holder !== agent) throw new MailError(`message ${id} belongs to ${holder}`, EXIT.taken);
     if (old && FINAL_STATES.includes(old.state)) throw new MailError(`message ${id} is already ${old.state}`, EXIT.taken);
     if (old && !opts.resume) throw new MailError(`message ${id} is already claimed (use --resume)`, EXIT.taken);
     const receipt = { state: 'claimed', attempts: (old?.attempts ?? 0) + 1, at: new Date().toISOString() };
@@ -246,21 +274,27 @@ const commands = {
     if (!msg) throw new MailError(`no message ${id}`, EXIT.usage);
     return messages
       .filter((m) => m.thread === msg.thread)
-      .map((m) => ({ ...m, trust: trustOf(config, m), receipt: readReceipt(root, m.to, m.id) }));
+      .map((m) => ({ ...m, trust: trustOf(config, m), receipt: receiptOf(root, config, m) }));
   },
 
   // Every message with its receipt, and what could not be read, for a program that has to know all threads.
   all(root) {
     const config = loadConfig(root);
     const { messages, problems } = readAll(root, config);
-    return { messages: messages.map((m) => ({ ...m, receipt: readReceipt(root, m.to, m.id) })), problems };
+    return { messages: messages.map((m) => ({ ...m, receipt: receiptOf(root, config, m) })), problems, ...(config.teams && { teams: config.teams }) };
   },
 
   beat(root, opts) {
     const config = loadConfig(root);
     const agent = requireAgent(config, opts.as);
     if (!opts.state) throw new MailError('--state is required, for example idle or working', EXIT.usage);
-    const beat = { state: opts.state, note: opts.note || '', at: new Date().toISOString() };
+    let team;
+    try {
+      team = opts.team && JSON.parse(opts.team);
+    } catch {
+      throw new MailError('--team must be JSON', EXIT.usage);
+    }
+    const beat = { state: opts.state, note: opts.note || '', ...(team && { team }), at: new Date().toISOString() };
     writeAtomic(join(root, 'status', `${agent}.json`), JSON.stringify(beat) + '\n');
     return beat;
   },
@@ -276,8 +310,8 @@ const commands = {
       const age = beat?.at ? (Date.now() - Date.parse(beat.at)) / 60000 : null;
       const row = { beat, stale: age === null || age > config.staleMinutes, new: 0, claimed: 0, done: 0, parked: 0, broken: 0, costUsd: 0 };
       for (const msg of messages) {
-        if (msg.to !== agent) continue;
-        const receipt = readReceipt(root, agent, msg.id);
+        const receipt = receiptOf(root, config, msg);
+        if ((receipt?.agent ?? msg.to) !== agent) continue;
         row[receipt?.state ?? 'new'] += 1;
         row.costUsd += Number(receipt?.costUsd) || 0;
       }
@@ -302,6 +336,8 @@ function main() {
       re: { type: 'string' },
       state: { type: 'string' },
       note: { type: 'string' },
+      team: { type: 'string' },
+      priority: { type: 'string' },
       cost: { type: 'string' },
       resume: { type: 'boolean' },
     },
