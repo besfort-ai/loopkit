@@ -40,7 +40,8 @@ async function fakeGitHub(t, origin) {
       hub.onAsk?.(hub.asked);
       return hub.repo ? send(hub.repo) : send({ message: 'down' }, 502);
     }
-    const fresh = (pr) => ({ ...pr, head: { ...pr.head, sha: head(pr.head.ref) } });
+    // "shown" is an answer from before the last push.
+    const fresh = (pr) => ({ ...pr, head: { ...pr.head, sha: hub.shown ?? head(pr.head.ref) } });
     if (path === '/repos/o/r/pulls' && req.method === 'POST') {
       const number = hub.pulls.length + 1;
       hub.pulls.push({ number, state: 'open', merged: false, mergeable_state: 'blocked', html_url: `http://x/${number}`, title: body.title, body: body.body, head: { ref: body.head } });
@@ -956,6 +957,134 @@ test('commits that somebody else pushed to the branch are not merged', async (t)
   assert.equal(s.hub.merges.length, 0);
   assert.deepEqual(s.inbox('lead').map((m) => m.subject), ['Changed by someone else: Change the app']);
   assert.equal(s.inbox('lead')[0].outcome, 'needs-person');
+});
+
+// The second version is pushed, and GitHub still answers with the first one.
+async function oldAnswer(t, extra) {
+  const s = await setup(t, extra);
+  await s.good({ 'app.txt': 'two\n' });
+  const first = s.hub.head(s.branch);
+  const note = await sentBack(s);
+  s.hub.shown = first;
+  const res = await s.good({ 'app.txt': 'three\n' }, { note });
+  assert.equal(res.status, 0, res.stderr);
+  const second = s.hub.head(s.branch);
+  assert.notEqual(second, first);
+  s.hub.finish(s.branch, 'success');
+  return { ...s, first, second, subjects: () => s.inbox('lead').map((m) => m.subject) };
+}
+const times = async (count, run) => {
+  for (let i = 0; i < count; i++) await run();
+};
+
+test('an old answer of GitHub that is right one round later is no word to anybody', async (t) => {
+  const s = await oldAnswer(t);
+  assert.deepEqual(s.subjects(), []);
+  assert.match(note(s), /earlier commit/);
+  s.hub.shown = undefined;
+  await s.publish();
+  assert.deepEqual(s.hub.merges.map((m) => m.sha), [s.second]);
+  await s.publish();
+  assert.deepEqual(s.subjects(), ['Merged: Change the app']);
+  assert.equal(s.fixes().length, 1, 'only the red check of the first version');
+});
+
+test('an old answer of GitHub that stays is told once with both commits, and again when it is settled', async (t) => {
+  const s = await oldAnswer(t);
+  await times(3, s.publish);
+  assert.deepEqual(s.subjects(), [], 'the fifth round tells it, and this was the fourth');
+  await times(3, s.publish);
+  assert.deepEqual(s.subjects(), ['Shows an earlier commit: Change the app']);
+  const [told] = s.inbox('lead');
+  assert.equal(told.outcome, 'needs-person');
+  assert.ok(told.body.includes(s.first) && told.body.includes(s.second), told.body);
+  assert.equal(s.hub.merges.length, 0);
+  s.hub.shown = undefined;
+  await s.publish();
+  assert.equal(s.hub.merges.length, 1);
+  await s.publish();
+  assert.deepEqual(s.subjects().slice(1), ['Settled: Change the app', 'Merged: Change the app']);
+  assert.equal(s.inbox('lead')[1].outcome, 'waiting');
+  assert.ok(s.inbox('lead')[1].body.includes(s.second));
+});
+
+test('a next version settles an old answer that was told', async (t) => {
+  const s = await oldAnswer(t);
+  await times(5, s.publish);
+  s.hub.shown = undefined;
+  const { id: more } = s.mail(['send', '--as', 'lead', '--to', 'relay', '--type', 'task', '--re', s.id, '--subject', 'More'], 'x');
+  await s.good({ 'app.txt': 'four\n' }, { note: more });
+  await s.publish();
+  assert.deepEqual(s.subjects(), ['Shows an earlier commit: Change the app', 'Settled: Change the app']);
+});
+
+test('a push of somebody else right after our own is told as soon as GitHub shows it, and never merged', async (t) => {
+  const s = await oldAnswer(t);
+  const theirs = personCommits(s, 'app.txt', 'by hand\n');
+  s.hub.finish(s.branch, 'success');
+  await s.publish();
+  assert.deepEqual(s.subjects(), [], 'the answer is still the old one');
+  s.hub.shown = undefined;
+  await times(3, s.publish);
+  assert.deepEqual(s.subjects(), ['Changed by someone else: Change the app']);
+  assert.equal(s.inbox('lead')[0].outcome, 'needs-person');
+  assert.equal(s.hub.head(s.branch), theirs);
+  assert.equal(s.hub.merges.length, 0);
+});
+
+test('when the commit of somebody else is gone again, the lead hears that the pull request goes on', async (t) => {
+  const s = await setup(t);
+  await s.good({ 'app.txt': 'two\n' });
+  const ours = s.hub.head(s.branch);
+  const theirs = personCommits(s, 'app.txt', 'by hand\n');
+  await s.publish();
+  const subjects = () => s.inbox('lead').map((m) => m.subject);
+  s.git('origin', 'update-ref', `refs/heads/${s.branch}`, ours);
+  await times(2, s.publish);
+  assert.deepEqual(subjects(), ['Changed by someone else: Change the app', 'Settled: Change the app']);
+  s.git('origin', 'update-ref', `refs/heads/${s.branch}`, theirs);
+  await times(2, s.publish);
+  assert.deepEqual(subjects().slice(2), ['Changed by someone else: Change the app'], 'it is told again when it comes back');
+  assert.equal(s.hub.merges.length, 0);
+});
+
+test('an old answer adds no comment to a pull request for a person, and settling it leaves the merge to them', async (t) => {
+  const s = await oldAnswer(t, { askAlways: true });
+  s.hub.pulls[0].mergeable_state = 'dirty';
+  await times(5, s.publish);
+  assert.equal(s.hub.comments.length, 0);
+  assert.deepEqual(s.subjects(), ['Needs a person: Change the app', 'Shows an earlier commit: Change the app']);
+  s.hub.shown = undefined;
+  s.hub.pulls[0].mergeable_state = 'clean';
+  await times(2, s.publish);
+  assert.equal(s.subjects().at(-1), 'Settled: Change the app');
+  assert.equal(s.inbox('lead').at(-1).outcome, 'needs-person');
+  assert.equal(s.hub.merges.length, 0);
+});
+
+test('a next version for a person waits while GitHub shows an earlier commit of our own', async (t) => {
+  const s = await oldAnswer(t, { askAlways: true });
+  const { id: more } = s.mail(['send', '--as', 'lead', '--to', 'relay', '--type', 'task', '--re', s.id, '--subject', 'More'], 'x');
+  await s.good({ 'app.txt': 'four\n' }, { note: more });
+  assert.equal(s.hub.head(s.branch), s.second);
+  assert.deepEqual(s.subjects(), ['Needs a person: Change the app']);
+  s.hub.shown = undefined;
+  const res = await s.publish();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.git('origin', 'show', `${s.branch}:app.txt`), 'four');
+  assert.deepEqual(s.subjects(), ['Needs a person: Change the app']);
+});
+
+test('a version that was pushed is not taken for the work of somebody else when the round failed after the push', async (t) => {
+  const s = await setup(t, { reviewerTokenFile: 'token' });
+  await s.good({ 'app.txt': 'two\n' });
+  const id = await sentBack(s);
+  s.hub.onReview = (send) => send({ message: 'down' }, 502);
+  assert.equal((await s.good({ 'app.txt': 'three\n' }, { note: id })).status, 1);
+  s.hub.onReview = undefined;
+  s.hub.finish(s.branch, 'success');
+  await times(2, s.publish);
+  assert.deepEqual(s.inbox('lead').map((m) => m.subject), ['Merged: Change the app']);
 });
 
 const refusals = {

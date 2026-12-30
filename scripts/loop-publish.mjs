@@ -26,6 +26,8 @@ const DEFAULTS = { ...OUTBOX_DEFAULTS, visibilityFile: '', requiredChecks: [], a
 const REQUIRED = ['agent', 'builder', 'reportTo', 'mail', 'outbox', 'verdicts', 'repo', 'state', 'slug', 'tokenFile'];
 const MAX_VERDICT = 256 * 1024;
 const MAX_NAMES = 50;
+// So many rounds in a row GitHub may show another commit that the publisher pushed itself, before a person hears of it.
+const OLD_ANSWERS = 5;
 
 function send(config, to, type, re, subject, body, outcome) {
   const args = ['send', '--to', to, '--type', type, '--re', re, '--subject', oneLine(subject)];
@@ -50,7 +52,10 @@ const askForUpdate = (config, { id, title }) =>
   tell(config, config.builder, 'task', id, `Fix: ${title}`, `${config.base} moved on since the review. Bring the branch up to date with ${config.base} and check that the change is still right.`);
 
 const prPath = (config, thread) => join(config.state, `${thread}.json`);
-const save = (config, pr) => writeAtomic(prPath(config, pr.thread), JSON.stringify(pr, null, 2) + '\n');
+const save = (config, pr) => {
+  writeAtomic(prPath(config, pr.thread), JSON.stringify(pr, null, 2) + '\n');
+  return pr;
+};
 
 const remote = (config) => config.remote ?? `https://github.com/${config.slug}.git`;
 
@@ -167,10 +172,14 @@ async function publish(config, gh, file, again) {
     }
     const owner = config.slug.split('/')[0];
     const [open] = await gh.rest('GET', `/pulls?state=open&head=${owner}:${encodeURIComponent(note.branch)}&base=${config.base}`);
-    const { person, asked, baseChanges } = saved.number === open?.number ? saved : {};
+    const { person, asked, baseChanges, pushed: before = [], unsettled } = saved.number === open?.number ? saved : {};
     const forPerson = personNote(config, { start: verdict.start, sha, person, keepCommits });
     // What the publisher pushed itself, also when the last push was cut off before it was noted down.
     const ours = [sha, git(config.repo, ['rev-parse', '--verify', '--quiet', publishedRef(note)]).out];
+    const pushed = [...new Set([...before, ours[1], sha].filter(Boolean))];
+    if (forPerson && open && !ours.includes(open.head.sha) && pushed.includes(open.head.sha)) {
+      throw new Error(`GitHub shows an earlier commit of pull request ${open.number}, so the newer version waits`);
+    }
     let why = '';
     if (forPerson && open && !ours.includes(open.head.sha)) {
       why = `${open.html_url} holds commits by someone else, so this newer version stays on this machine. A person has to decide.`;
@@ -195,10 +204,13 @@ async function publish(config, gh, file, again) {
     const text = { title: note.title, body: `${forPerson && `${forPerson}\n\n`}${note.publicText}\n\n---\nWritten and reviewed by automated agents.` };
     // The text first: if GitHub fails here, nothing is half done.
     if (open) await gh.rest('PATCH', `/pulls/${open.number}`, text);
+    // Before the push, so that its commit is known as our own, also when the round fails before the end.
+    const known = open && saved.number === open.number && { ...saved, pushed };
+    if (known) save(config, known);
     await mustNetworkGit(config, config.repo, ['push','--quiet', remote(config), `${sha}:refs/heads/${note.branch}`], gh.gitEnv());
     mustGit(config.repo, ['update-ref', publishedRef(note), sha]);
     // This version is public now, also when the round fails before the end, so the report has to hold its notes.
-    if (open && saved.number === open.number) save(config, { ...saved, workNotes: note.workNotes });
+    if (known) save(config, { ...known, workNotes: note.workNotes });
     const { number } = open ?? (await gh.rest('POST', '/pulls', { ...text, head: note.branch, base: config.base }));
     if (config.reviewerTokenFile) {
       const reviewer = github(config, config.reviewerTokenFile);
@@ -206,7 +218,7 @@ async function publish(config, gh, file, again) {
       const keep = note.workNotes || note.forPerson || findWorkNotes(String(verdict.text ?? ''));
       await reviewer.rest('POST', `/pulls/${number}/reviews`, { commit_id: sha, event: 'APPROVE', body: String((!keep && verdict.text) || 'Approved by automated review.') });
     }
-    save(config, { number, thread: note.thread, id: note.id, ...text, sha, start: verdict.start, main: verdict.main, keepCommits, person: Boolean(forPerson), asked, baseChanges, reviewFrom, forPerson: note.forPerson, workNotes: note.workNotes, private: verdict.private === true });
+    save(config, { number, thread: note.thread, id: note.id, ...text, sha, pushed, unsettled, start: verdict.start, main: verdict.main, keepCommits, person: Boolean(forPerson), asked, baseChanges, reviewFrom, forPerson: note.forPerson, workNotes: note.workNotes, private: verdict.private === true });
     return `pull request ${number}`;
   } finally {
     rmSync(bundle, { force: true });
@@ -326,6 +338,26 @@ async function baseChangesOf(gh, number) {
   return events.filter(({ event }) => ['base_ref_changed', 'automatic_base_change_succeeded'].includes(event)).map(({ id }) => id);
 }
 
+// GitHub shows a commit that the publisher pushed itself, but not the one it expects. Right after a push that is
+// mostly an answer from before it, so nothing happens until it is still so after some rounds.
+function waitForAnswer(config, pr, { html_url: url, head }) {
+  const late = (pr.late ?? 0) + 1;
+  if (late === OLD_ANSWERS) {
+    tell(config, config.reportTo, 'result', pr.id, `Shows an earlier commit: ${pr.title}`, `GitHub shows commit ${head.sha} for ${url}, and not ${pr.sha}, which belongs there. This program pushed both. Either GitHub still gives an old answer, or the branch was set back, or the last push was not finished. Nothing is merged as long as it is like that. A person has to look.`, 'needs-person');
+  }
+  if (late <= OLD_ANSWERS) save(config, { ...pr, late, unsettled: pr.unsettled || late === OLD_ANSWERS });
+  return `pull request ${pr.number}: GitHub shows an earlier commit`;
+}
+
+// GitHub shows the expected commit again. Whoever was told to look at another one hears that this is over.
+function settle(config, pr, url, forPerson) {
+  if (!pr.unsettled) return save(config, { ...pr, late: 0 });
+  const next = forPerson ? 'As before, only a person may merge it.' : 'This program goes on with it by itself.';
+  tell(config, config.reportTo, 'result', pr.id, `Settled: ${pr.title}`, `${url} is at commit ${pr.sha} now, the one that was pushed after the review. Nobody has to act on the earlier message about another commit any more. ${next}`, forPerson ? 'needs-person' : 'waiting');
+  // Without "sentBack", so that another commit is told again when it comes back.
+  return save(config, { ...pr, late: 0, unsettled: false, sentBack: undefined });
+}
+
 async function follow(config, gh, pr) {
   const now = await gh.rest('GET', `/pulls/${pr.number}`);
   if (now.merged || now.state === 'closed') {
@@ -346,7 +378,10 @@ async function follow(config, gh, pr) {
     renameSync(prPath(config, pr.thread), join(config.state, 'closed', `${pr.thread}-${pr.number}.json`));
     return '';
   }
+  const isExpected = now.head.sha === pr.sha;
+  if (!isExpected && pr.pushed?.includes(now.head.sha)) return waitForAnswer(config, pr, now);
   const forPerson = personNote(config, pr);
+  if (isExpected && !pr.held && (pr.late || pr.unsettled)) pr = settle(config, pr, now.html_url, forPerson);
   if (forPerson) pr = await leaveToPerson(config, gh, pr, now, forPerson);
   if (pr.sentBack === now.head.sha) return '';
   if (pr.held) return `pull request ${pr.number} waits for a person, because a newer version is not pushed`;
@@ -357,12 +392,12 @@ async function follow(config, gh, pr) {
     sentBack(more(task));
     return '';
   };
-  if (now.head.sha !== pr.sha) {
+  if (!isExpected) {
     // The person who was asked works on it.
     if (forPerson) return waits;
     // Somebody else pushed to the branch, so the review doesn't cover it any more.
     tell(config, config.reportTo, 'result', pr.id, `Changed by someone else: ${pr.title}`, `${now.html_url} holds commits that were not reviewed. A person has to decide.`, 'needs-person');
-    sentBack();
+    sentBack({ late: 0, unsettled: true });
     return '';
   }
   const runs = await gh.list(`/actions/runs?head_sha=${pr.sha}`, 'workflow_runs');
