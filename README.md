@@ -65,7 +65,15 @@ For agents in separate sessions, accounts or tools that should hand each other w
 
 Some files are better merged by a person, for example those that describe servers. Name them in `askPaths` of `loop-publish`, or set `askAlways` for the whole repository. Agents still build and review such a change and open the pull request, but the publisher never merges it. GitHub itself doesn't hold anybody back in a private repository without rules: only the publisher keeps to this setting.
 
-Read [docs/unattended.md](docs/unattended.md) first. It also says what this does not protect you from.
+A finished change is merged with a squash. When the commits themselves have to stay, for example because one of them has a tag, put this line into the text of the task, on a line of its own:
+
+```text
+Merge: commit
+```
+
+Then its commits go out unchanged, the review covers each of them, and the pull request is merged with a merge commit. A quoted line (`> Merge: commit`) doesn't count. The repository has to allow merge commits. See [Keep the commits](docs/unattended.md#keep-the-commits).
+
+These scripts need Node.js 26 and git 2.38, or newer. Read [docs/unattended.md](docs/unattended.md) first. It also says what this does not protect you from.
 
 ## Backlog format
 

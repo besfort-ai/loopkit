@@ -152,6 +152,12 @@ test('a file broken by one agent does not blind the overseer', (t) => {
   assert.equal(agents.app.stale, false);
 });
 
+test('a text keeps the indentation of its first line, without empty lines around it', (t) => {
+  const { ok } = mailbox(t);
+  ok('project', task, '\n \n    first\n  second\n\n');
+  assert.equal(ok('relay', ['inbox']).messages[0].body, '    first\n  second');
+});
+
 const result = ['send', '--to', 'project', '--type', 'result', '--subject', 'Done'];
 
 test('a result carries its outcome to the inbox and the thread', (t) => {

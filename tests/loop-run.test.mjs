@@ -1602,3 +1602,46 @@ test('with minFreeGb 0 a full disk ends the runner with an error', async (t) => 
   assert.equal(res.code, 1);
   assert.match(res.stderr, /ENOSPC/);
 });
+
+const sendKeep = (s, body = 'Please add it.\n\nMerge: commit') => s.mail(['send', '--as', 'lead', '--to', 'relay', '--type', 'task', '--subject', 'Add new.txt'], body).id;
+const noteOf = (s, task) => JSON.parse(readFileSync(join(s.dir, 'outbox', `${task}.json`), 'utf8'));
+
+test('keep commits: the builder is told, and the note asks for a review of every commit, also after a fix', (t) => {
+  const step = (text) => ({ write: { 'new.txt': text }, out: done() });
+  const s = setup(t, [step('one\n'), step('two\n'), step('three\n')]);
+  const task = sendKeep(s);
+  s.run();
+  assert.match(s.calls()[0].prompt, /go out as they are/);
+  assert.match(s.calls()[0].prompt, /only a change to an earlier commit could solve[^\n]*"parked"/);
+  assert.equal(noteOf(s, task).keepCommits, true);
+  const { id: fix } = s.send('task', 'github', ['--re', task]);
+  s.run();
+  assert.equal(noteOf(s, fix).keepCommits, true);
+  const quoted = sendKeep(s, 'Please add it.\n\n> Merge: commit');
+  s.run();
+  assert.doesNotMatch(s.calls()[2].prompt, /go out as they are/);
+  assert.equal(noteOf(s, quoted).keepCommits, undefined);
+});
+
+test('keep commits: main is merged into the branch, with a text that can be public', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'one\n' }, out: done() }, { write: { 'new.txt': 'two\n' }, out: done('Fix it') }]);
+  const task = sendKeep(s);
+  s.run();
+  const repo = join(s.dir, 'repo');
+  const first = s.git(repo, 'rev-parse', `task/${task}`);
+  pushSecond(s);
+  s.send('task', 'github', ['--re', task]);
+  s.run();
+  assert.equal(s.git(repo, 'rev-parse', `task/${task}~1^1`), first);
+  assert.equal(s.git(repo, 'log', '-1', '--format=%s', `task/${task}~1`), 'Merge main into this branch');
+});
+
+test('keep commits: a merge that changes no file is kept too', (t) => {
+  const s = setup(t, [{ out: done('Take over the second branch') }], { checks: ['git merge -q --no-commit -s ours origin/second'] });
+  pushSecond(s);
+  const task = sendKeep(s);
+  const res = s.run();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.reports()[0].outcome, 'built');
+  assert.equal(s.git(join(s.dir, 'repo'), 'rev-parse', `task/${task}^2`), s.git(join(s.dir, 'origin'), 'rev-parse', 'second'));
+});

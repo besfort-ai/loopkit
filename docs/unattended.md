@@ -1,6 +1,8 @@
 # Running agents unattended
 
-Four small programs, plain Node.js 26 or newer, no dependencies. Each has one job and only the keys for that job.
+Four small programs, plain Node.js 26 or newer and git 2.38 or newer, no other dependencies. Each has one job and only the keys for that job.
+
+Check `git --version` before you set them up or update them, because some systems still ship an older git, for example Ubuntu 22.04 with 2.34. With an older one, `loop-review` gives no verdict for a branch that holds a merge, and `loop-run` makes such a merge whenever it brings a branch up to date. `loop-publish` can't check the merge of a task that [keeps its commits](#keep-the-commits), so nobody hears that it was merged.
 
 ```text
 lead ──task──▶ mailbox ──▶ loop-run ──bundle──▶ loop-review ──verdict──▶ loop-publish ──▶ pull request ──▶ merged
@@ -178,13 +180,14 @@ Every message of type `result` from `loop-run` and `loop-publish` has a header f
 | `merged-needs-person` | `loop-publish` | The pull request is merged, but the task is not finished: a person still has to do what the report says. Don't close the task on it. |
 | `closed` | `loop-publish` | The pull request is closed without merging. |
 | `waiting` | `loop-publish` | Not merged yet. The publisher keeps watching. |
-| `needs-person` | `loop-run`, `loop-publish` | A person has to act: there is no change to publish but something left for a person, or the change is not published or not pushed, only a person may merge it, someone else changed it, or it needs a look. If there is a pull request, the publisher keeps watching it, so `merged` or `closed` can still follow. |
+| `blocked` | `loop-publish` | Not merged, because a setting on GitHub doesn't allow the merge commit the task asks for. The report names the setting. The publisher keeps watching and merges when it is changed. |
+| `needs-person` | `loop-run`, `loop-publish` | A person has to act: there is no change to publish but something left for a person, or the change is not published or not pushed, only a person may merge it, someone else changed it, or it needs a look. With the subject `Check the merge` the pull request is merged already, but [its commits or files are not what they should be](#keep-the-commits), and nothing follows. If there is a pull request, the publisher keeps watching it, so `merged` or `closed` can still follow. |
 
 ### What a result says
 
 A result with the outcome `unchanged` holds the report of `loop-run` described under [Texts](#texts).
 
-A result with the outcome `merged` or `merged-needs-person` holds the link of the pull request, then for `merged-needs-person` what a person still has to do, and then the work notes under the line `Work notes:`. They are the notes of the last version that `loop-publish` pushed, not of one it refused, sent back or didn't push. Without work notes the line is left out. When all of it is too long for one message, it is cut at the end and a line says so. Work notes that look like they hold a secret are left out, and the message says that instead.
+A result with the outcome `merged` or `merged-needs-person` holds the link of the pull request, then for `merged-needs-person` what a person still has to do, and then the work notes under the line `Work notes:`. They are the notes of the last version that `loop-publish` pushed, not of one it refused, sent back or didn't push. Without work notes the line is left out. When all of it is too long for one message, it is cut at the end and a line says so. Work notes that look like they hold a secret are left out, and the message says that instead. With the subject `Check the merge` and the outcome `needs-person` it says first what is wrong with the merge, and the rest follows in the same way.
 
 A program that closes tasks closes them on `merged` or `unchanged` only, never on `merged-needs-person`. A value it doesn't know means that a person has to look, never that the task is finished. `loop-mail` does the same: it doesn't deliver a message with an unknown value, and `inbox` and `status` list it under `problems`. So update such a program, and every copy of `loop-mail` that reads the mailbox, before the programs that send a new value.
 
@@ -206,11 +209,13 @@ Optional `reviewerTokenFile`: path to a separate GitHub token (for example a sec
 
 It refuses a change that touches `protectedPaths` (names that count in every folder), removes tests, adds links or submodules, or holds a secret or a `forbidden` pattern. Then nothing is pushed and the lead gets a message. A change the reviewer refused goes back to the builder, also without a push.
 
-What it pushes is one new commit with the reviewed files, title and public text. The builder's own commits, their messages, the work notes and `forPerson` stay on the machine. The review text that `reviewerTokenFile` posts is replaced by a fixed sentence in three cases: when there are work notes or when `forPerson` isn't empty, because the reviewer has read them, and when the review text itself matches the patterns for work notes. A yes ends when `main` changes one of the same files before the change is merged.
+It also refuses a note in the outbox that belongs to no message for the `builder` in the mailbox, or whose thread has lost its first task. Nothing is pushed then and nobody gets a message: `loop-publish` shows `trouble` with the id and tries again in each round. So when you clean up the mailbox, keep all messages of a thread until the lead has the result that its pull request is merged or closed. The publisher also reads them before it merges. If they are gone already, put them back, or take the `.json` and the `.bundle` of that note out of the outbox and give the task again.
+
+Unless the task asks to [keep its commits](#keep-the-commits), what it pushes is one new commit with the reviewed files, title and public text. The builder's own commits, their messages, the work notes and `forPerson` stay on the machine. The review text that `reviewerTokenFile` posts is replaced by a fixed sentence in three cases: when there are work notes or when `forPerson` isn't empty, because the reviewer has read them, and when the review text itself matches the patterns for work notes. A yes ends when `main` changes one of the same files before the change is merged.
 
 When the files in `.github/workflows` on `main` are no longer those the branch starts from, nothing is pushed, and the builder is asked to bring the branch up to date. GitHub would refuse the push, because the token has no right to change workflows.
 
-It merges a pull request itself, once every required check succeeded, no workflow failed and GitHub's own rules allow it. Commits it didn't push are never merged. What you leave to a person it never merges either, see [below](#leave-the-merge-to-a-person).
+It merges a pull request itself, once every required check succeeded, no workflow failed and GitHub's own rules allow it. Commits it didn't push are never merged. When the base branch of the pull request was changed on GitHub (the events `base_ref_changed` and `automatic_base_change_succeeded`), the change goes back to the builder once and needs a new review. What you leave to a person it never merges either, see [below](#leave-the-merge-to-a-person).
 
 Which checks are required comes from the rules of the branch on GitHub. `requiredChecks` adds more by name, for example `["test", "Analyze (javascript-typescript)"]`. Name every check there that GitHub doesn't require itself, because one that hasn't started yet can't be noticed otherwise. A required check that is missing, still running, skipped, cancelled or neutral holds the merge back. So does a branch without any required check, and rules that can't be read.
 
@@ -223,6 +228,33 @@ Once all workflow runs of the commit are completed, the publisher looks at the r
 A private repository on GitHub's free plan can't have rules, and GitHub says so when it is asked for them. Then the names in `requiredChecks` count alone, for example `"requiredChecks": ["test"]`, and without a name nothing is merged there. GitHub doesn't hold a merge back in such a repository, so name every check that has to be green.
 
 A check that isn't a job of a GitHub Actions workflow needs a token that can also read checks and commit statuses. GitHub doesn't offer the permission for checks on fine-grained personal tokens. The token of a GitHub App can have it. With a token that can't read them, such a check counts as missing, and the lead is told once.
+
+### Keep the commits
+
+A pull request is merged with a squash. That loses the single commits, also one with a tag. When they have to stay, put this line into the text of the task:
+
+```text
+Merge: commit
+```
+
+- It counts only like this, on a line of its own without anything before it. A quoted line (`> Merge: commit`) or an indented one doesn't count.
+- It counts only in a task in the mailbox, from the agent that gave the first task of the thread. A pull request, a result, a file or the note of the builder can't ask for it, and neither can a task from `loop-publish` that quotes it.
+- It holds for the whole thread, also for later fixes.
+- Put it into the first task if you can. When a later task asks for it and the pull request is already open, that one holds a single new commit and not those of the task. It is not squashed then, and the lead gets `needs-person`. Close it, delete its branch on GitHub and give one more task in the same thread, and the commits go out in a new pull request. If a person merges the old one all the same, the lead gets `Check the merge` instead of `merged`.
+
+What is different then:
+
+- **The commits go out as they are**, with the same ids, also those that somebody else made and that are not on `main` yet. So their authors, mail addresses and texts become public, also those of the builder. Main is merged into the branch, never the other way round with a rebase.
+- **Each commit is checked**, and not only the difference at the end. A secret, a `forbidden` pattern, a change to `protectedPaths`, work notes or a text that skips the tests stops the change. The lead gets `needs-person` with the commit and the words that were found, but never a secret. No commit is changed. More than 200 commits are refused, and so is a merge of more than two branches at once, because the review can't show what that changes.
+- **A problem in an earlier commit needs a person.** The builder may not change or remove a commit, and a later one doesn't take the problem out of the history. So when the review refuses an earlier commit, the builder is told to park the task and name it. Then put the commit right yourself on a branch of your own and give a new task for that branch, or give a new task without the line, so that the change is squashed.
+- **The review covers each commit** with its author, text and difference, always on `model`. The limits `maxDiffLines` and `maxDiffKb` count for all commits together too. A yes without that, for example from an older version of `loop-review`, sends the change back for a new review.
+- **Nothing is pushed over public commits.** If the branch on GitHub has commits that a newer version doesn't hold, a person has to decide. Until then the open pull request with the older version isn't merged automatically, and it doesn't go back to the builder either. That ends when a version is pushed that holds the public commits.
+- **It is merged with a merge commit.** Before that, `loop-publish` asks GitHub whether the repository ("Allow merge commits") and the rules for `main` ("Require linear history", "Allowed merge methods", the merge queue) allow it. If not, the lead gets `blocked` with the name of the setting. It never falls back to a squash. The older branch protection doesn't show its rule before the merge, so there the answer to the merge counts.
+- **The merge is checked afterwards.** Its files have to be what `git merge-tree --write-tree` makes of its two sides, and the commits have to be on `main`. If not, the lead gets `needs-person` with the subject `Check the merge`. This also holds when a person merges the pull request.
+
+For every task, with this line or without it, the reviewer sees what was changed by hand in a merge, such as a solved conflict, as a difference of its own. Git can't show that for a merge of more than two branches at once. Without the line such a merge isn't refused, and the reviewer is told to look for it in the difference at the end. In every task, the differences that were solved by hand in its merges count for `maxDiffLines` and `maxDiffKb`: the larger of them together and the difference at the end has to stay within the limit.
+
+Update `loop-mail`, `loop-run`, `loop-review` and `loop-publish` together before you use the line: an older one doesn't know it, and an older `loop-publish` would squash.
 
 ### Leave the merge to a person
 

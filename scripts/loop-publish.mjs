@@ -10,11 +10,13 @@
 // when every required check is there and green and GitHub allows it. Otherwise it sends the work back to the builder.
 // What askPaths or askAlways leave to a person becomes a pull request too, but it never merges that.
 // The builder's own commits stay on the machine: what goes out is one new commit with the reviewed files.
+// Only when the task itself asks to keep its commits, they go out unchanged and are merged with a merge commit.
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { hasSecret, writeAtomic } from './lib/files.mjs';
 import { github } from './lib/github.mjs';
+import { asksToKeepCommits, inspectCommits, mergeCommitProblem, mergedProblem } from './lib/keep-commits.mjs';
 import { OUTBOX_DEFAULTS, changedFiles, cleanName, collect, fetchBase, inspect, isOutdated, mainChanged, matchesPath, meetingPoint, readRegular, unpack } from './lib/outbox.mjs';
 import { baseRef, fitReport, git, loadConfig, mail, mustGit, mustNetworkGit, oneLine, sleep, stopOnSignal, tail } from './lib/proc.mjs';
 import { findWorkNotes, textProblem } from './lib/public-text.mjs';
@@ -61,12 +63,31 @@ function nameFiles(files) {
 // The sentence that leaves a pull request to a person, or nothing when the publisher may merge it.
 // Once it was left to a person it stays so ("person"), also when a later version or the settings change.
 // This is about who merges. What is left to do besides that is the builder's "forPerson" in the note.
-function personNote(config, { start, sha, person }) {
+function personNote(config, { start, sha, person, keepCommits }) {
   const files = config.askPaths.length ? changedFiles(config, start, sha).filter((file) => matchesPath(config.askPaths, file)) : [];
   if (!files.length && !config.askAlways && !person) return '';
   let what = nameFiles(files);
   if (config.askAlways || !files.length) what = `all of its files${what && `, above all ${what}`}`;
-  return `Only a person may merge this pull request, after a look at ${what}.`;
+  return `Only a person may merge this pull request, after a look at ${what}.${keepCommits ? ' Use "Create a merge commit" for it, because its commits have to be kept.' : ''}`;
+}
+
+// Whether the task asks to keep its commits. Only the mailbox says so, never the note of the builder.
+function keepsCommits(config, note) {
+  const history = mail(config, ['thread', note.thread]);
+  // Otherwise a note could choose the task it is merged for, or the first task is gone and only later ones are left.
+  if (history[0].id !== note.thread || !history.some((msg) => msg.id === note.id && msg.to === config.builder)) {
+    throw new Error(`${note.id} is no message for ${config.builder} in a whole thread ${note.thread}`);
+  }
+  return asksToKeepCommits(history.filter((msg) => msg.from !== config.agent), config.builder);
+}
+
+// For a pull request that was opened with one new commit, and only then a task asked to keep the commits.
+const askedTooLate = (config) => `The pull request was opened before the task asked to keep its commits. It holds one new commit instead of them, so merging it doesn't bring them to ${config.base}, and it is not squashed. To go on, close it, delete its branch on GitHub and give one more task in the same thread. Then the commits go out in a new pull request.`;
+
+// Whether the branch on GitHub, if there is one, holds only commits that this version holds too.
+async function holdsPublished(config, gh, { branch }, sha) {
+  const found = await mustNetworkGit(config, config.repo, ['ls-remote', remote(config), `refs/heads/${branch}`], gh.gitEnv());
+  return !found || git(config.repo, ['merge-base', '--is-ancestor', found.split('\t')[0], sha]).ok;
 }
 
 // Null as long as there is no review of exactly this version.
@@ -106,8 +127,9 @@ function reviewedCommit(config, note, sha, { start, at }) {
 async function publish(config, gh, file, again) {
   const { note, digest, bundle } = collect(config, file, join(config.state, 'incoming'));
   try {
+    const keepCommits = keepsCommits(config, note);
     const work = await unpack(config, note, bundle);
-    const problem = inspect(config, note, work);
+    const problem = inspect(config, note, work) || (keepCommits && inspectCommits(config, work));
     if (problem) {
       tell(config, config.reportTo, 'result', note.id, `Not published: ${note.title}`, `The change stays on this machine because ${problem}.`, 'needs-person');
       return 'refused';
@@ -125,24 +147,43 @@ async function publish(config, gh, file, again) {
       return 'sent back';
     }
     if (verdict.sha !== work) throw new Error('this is not the reviewed commit');
-    const sha = isOutdated(config, work, verdict) || hasOldWorkflows(config, verdict) ? '' : reviewedCommit(config, note, work, verdict);
+    if (keepCommits && verdict.everyCommit !== true) {
+      tell(config, config.builder, 'task', note.id, `Fix: ${note.title}`, 'The commits of this change are kept, and the review covers only the difference at the end, not every commit. Nothing new is public. Hand it over again on the same branch for a new review, also when there is nothing to change.');
+      return 'sent back';
+    }
+    const path = prPath(config, note.thread);
+    const saved = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {};
+    // The base of the pull request was changed after this task was given, so the yes can be from before that. The
+    // builder already has a newer task. Ids begin with the time.
+    const { reviewFrom } = saved;
+    if (reviewFrom && note.id < reviewFrom) return 'needs a newer version';
+    // A kept commit has to meet main where the reviewer saw it too.
+    const kept = () => (meetingPoint(config, work) === verdict.start ? work : '');
+    const isOld = isOutdated(config, work, verdict) || hasOldWorkflows(config, verdict);
+    const sha = isOld ? '' : keepCommits ? kept() : reviewedCommit(config, note, work, verdict);
     if (!sha) {
       askForUpdate(config, note);
       return 'sent back';
     }
     const owner = config.slug.split('/')[0];
     const [open] = await gh.rest('GET', `/pulls?state=open&head=${owner}:${encodeURIComponent(note.branch)}&base=${config.base}`);
-    const path = prPath(config, note.thread);
-    const saved = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {};
-    const { person, asked } = saved.number === open?.number ? saved : {};
-    const forPerson = personNote(config, { start: verdict.start, sha, person });
+    const { person, asked, baseChanges } = saved.number === open?.number ? saved : {};
+    const forPerson = personNote(config, { start: verdict.start, sha, person, keepCommits });
     // What the publisher pushed itself, also when the last push was cut off before it was noted down.
     const ours = [sha, git(config.repo, ['rev-parse', '--verify', '--quiet', publishedRef(note)]).out];
+    let why = '';
     if (forPerson && open && !ours.includes(open.head.sha)) {
-      const why = `${open.html_url} holds commits by someone else, so this newer version stays on this machine. A person has to decide.`;
+      why = `${open.html_url} holds commits by someone else, so this newer version stays on this machine. A person has to decide.`;
+    } else if (keepCommits && !(await holdsPublished(config, gh, note, sha))) {
+      why = `The branch ${note.branch} on GitHub has commits that the new version doesn't hold. The commits of this task are kept, so nothing is pushed over them. A person has to decide.`;
+      if (open) why += ` Until then this program doesn't merge the pull request: ${open.html_url}`;
+      if (open && saved.number === open.number && !saved.keepCommits) why += `\n\n${askedTooLate(config)}`;
+    }
+    if (why) {
       tell(config, config.reportTo, 'result', note.id, `Not pushed: ${note.title}`, why, 'needs-person');
+      // "held" keeps the older version from being merged as if nothing had happened, until a newer one is pushed.
       // What this version leaves for a person still counts when the pull request is merged.
-      if (note.forPerson && saved.number) save(config, { ...saved, forPerson: note.forPerson });
+      if (saved.number) save(config, { ...saved, held: true, ...(note.forPerson && { forPerson: note.forPerson }) });
       return 'not pushed';
     }
     // A yes for a private repository let internal content through. Asked as late as possible, and an error stops here.
@@ -165,7 +206,7 @@ async function publish(config, gh, file, again) {
       const keep = note.workNotes || note.forPerson || findWorkNotes(String(verdict.text ?? ''));
       await reviewer.rest('POST', `/pulls/${number}/reviews`, { commit_id: sha, event: 'APPROVE', body: String((!keep && verdict.text) || 'Approved by automated review.') });
     }
-    save(config, { number, thread: note.thread, id: note.id, ...text, sha, start: verdict.start, main: verdict.main, person: Boolean(forPerson), asked, forPerson: note.forPerson, workNotes: note.workNotes, private: verdict.private === true });
+    save(config, { number, thread: note.thread, id: note.id, ...text, sha, start: verdict.start, main: verdict.main, keepCommits, person: Boolean(forPerson), asked, baseChanges, reviewFrom, forPerson: note.forPerson, workNotes: note.workNotes, private: verdict.private === true });
     return `pull request ${number}`;
   } finally {
     rmSync(bundle, { force: true });
@@ -279,12 +320,28 @@ function workNotes({ workNotes: notes }) {
   return hasSecret(notes) ? 'The work notes are left out, because they hold something that looks like a secret.' : `Work notes:\n\n${notes}`;
 }
 
+// The ids of the events that gave a pull request another base.
+async function baseChangesOf(gh, number) {
+  const events = await gh.list(`/issues/${number}/events`);
+  return events.filter(({ event }) => ['base_ref_changed', 'automatic_base_change_succeeded'].includes(event)).map(({ id }) => id);
+}
+
 async function follow(config, gh, pr) {
   const now = await gh.rest('GET', `/pulls/${pr.number}`);
   if (now.merged || now.state === 'closed') {
     let [subject, body, outcome] = now.merged ? ['Merged', now.html_url, 'merged'] : ['Closed without merging', now.html_url, 'closed'];
     // "merged" says that nothing is left, so it must not be used while a person has something to do.
     if (now.merged && pr.forPerson) [subject, body, outcome] = ['Merged, a person has to act', `${body}\n\nA person still has to:\n\n${pr.forPerson}`, 'merged-needs-person'];
+    if (now.merged) {
+      let problem = '';
+      if (pr.keepCommits) {
+        await fetchBase(config);
+        problem = mergedProblem(config, now.head.sha, now.merge_commit_sha, nameFiles);
+      } else if (keepsCommits(config, pr)) {
+        problem = `The task asks to keep its commits, but they are not on ${config.base}: the pull request was opened before that and held one new commit instead of them.`;
+      }
+      if (problem) [subject, body, outcome] = ['Check the merge', `${problem}\n\n${body}`, 'needs-person'];
+    }
     tell(config, config.reportTo, 'result', pr.id, `${subject}: ${pr.title}`, fitReport('', [body, now.merged && workNotes(pr)].filter(Boolean).join('\n\n'), ''), outcome);
     renameSync(prPath(config, pr.thread), join(config.state, 'closed', `${pr.thread}-${pr.number}.json`));
     return '';
@@ -292,11 +349,12 @@ async function follow(config, gh, pr) {
   const forPerson = personNote(config, pr);
   if (forPerson) pr = await leaveToPerson(config, gh, pr, now, forPerson);
   if (pr.sentBack === now.head.sha) return '';
+  if (pr.held) return `pull request ${pr.number} waits for a person, because a newer version is not pushed`;
   const waits = `pull request ${pr.number} ${forPerson ? 'waits for a person' : `(${now.mergeable_state})`}`;
-  const sentBack = () => save(config, { ...pr, sentBack: now.head.sha });
-  const sendToBuilder = (why) => {
-    tell(config, config.builder, 'task', pr.id, `Fix: ${pr.title}`, `Pull request ${pr.number} can't be merged yet. Fix it on the same branch.\n${why.join('\n')}`);
-    sentBack();
+  const sentBack = (more) => save(config, { ...pr, sentBack: now.head.sha, ...more });
+  const sendToBuilder = (why, more = () => ({})) => {
+    const task = tell(config, config.builder, 'task', pr.id, `Fix: ${pr.title}`, `Pull request ${pr.number} can't be merged yet. Fix it on the same branch.\n${why.join('\n')}`);
+    sentBack(more(task));
     return '';
   };
   if (now.head.sha !== pr.sha) {
@@ -322,6 +380,30 @@ async function follow(config, gh, pr) {
   if (!runs.length || runs.some((run) => run.status !== 'completed')) return waits;
   const open = await notGreen(config, gh, pr.sha, runs);
   if (open?.failed.length) return sendToBuilder(open.failed);
+  const baseChanges = await baseChangesOf(gh, pr.number);
+  if (baseChanges.some((id) => !pr.baseChanges?.includes(id))) {
+    const changed = `The base branch of the pull request was changed after the review, so the review doesn't count any more. Check that the change is still right for ${config.base} and hand it over again for a new review, also when there is nothing to change.`;
+    return sendToBuilder([changed], ({ id }) => ({ baseChanges, reviewFrom: id }));
+  }
+  // The lead hears it once, and the merge follows as soon as the setting allows it.
+  const blocked = (setting) => {
+    if (pr.told !== setting) {
+      tell(config, config.reportTo, 'result', pr.id, `Blocked: ${pr.title}`, `${now.html_url} has to be merged with a merge commit, because its commits are kept. That isn't possible: ${setting}. It is not squashed instead.`, 'blocked');
+      save(config, { ...pr, told: setting });
+    }
+    return `pull request ${pr.number}: ${setting}`;
+  };
+  if (pr.keepCommits) {
+    const problem = mergeCommitProblem(config, await gh.rest('GET', ''), await branchRules(gh, encodeURIComponent(config.base)));
+    if (problem) return blocked(problem);
+  } else if (keepsCommits(config, pr)) {
+    // Read again in each round, because a later task can ask for it while the pull request is open.
+    if (pr.told !== 'asked-too-late') {
+      tell(config, config.reportTo, 'result', pr.id, `Not merged: ${pr.title}`, `${now.html_url}\n${askedTooLate(config)}`, 'needs-person');
+      save(config, { ...pr, told: 'asked-too-late' });
+    }
+    return `pull request ${pr.number}: opened before the task asked to keep its commits`;
+  }
   // Everything below leads to a merge, or tells the lead why there is none.
   if (forPerson) return waits;
   if (runs.every((run) => ['skipped', 'neutral'].includes(run.conclusion))) {
@@ -351,7 +433,13 @@ async function follow(config, gh, pr) {
   if (pr.private && !(await askVisibility(gh))) {
     return sendToBuilder(['The change was reviewed for a private repository, and the repository is public now. Take out what is internal and hand it over again for a new review, also when there is nothing to take out.']);
   }
-  await gh.rest('PUT', `/pulls/${pr.number}/merge`, { sha: pr.sha, merge_method: 'squash', commit_title: `${pr.title} (#${pr.number})`, commit_message: pr.body });
+  try {
+    await gh.rest('PUT', `/pulls/${pr.number}/merge`, { sha: pr.sha, merge_method: pr.keepCommits ? 'merge' : 'squash', commit_title: `${pr.title} (#${pr.number})`, commit_message: pr.body });
+  } catch (err) {
+    // Without the right to administrate, nobody can read this rule of the older branch protection before.
+    if (!pr.keepCommits || err.status !== 405 || !/merge commit|linear history/i.test(err.message)) throw err;
+    return blocked(`GitHub refuses merge commits for ${config.base}, so look for "Require linear history" in its branch protection`);
+  }
   return '';
 }
 

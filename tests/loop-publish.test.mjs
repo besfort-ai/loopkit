@@ -10,13 +10,14 @@ import test from 'node:test';
 import { hangingGit } from './hanging-git.mjs';
 
 const scripts = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts');
+const LINE = 'Merge: commit';
 const TEST = 'one\ntwo\nthree\nfour\nok\n';
 
 const requires = (...names) => ({ type: 'required_status_checks', parameters: { required_status_checks: names.map((context) => ({ context })) } });
 
 // Just enough of GitHub: pull requests, workflow runs, rules, merging. "origin" is a bare repo on disk.
 async function fakeGitHub(t, origin) {
-  const hub = { pulls: [], runs: [], merges: [], reviews: [], comments: [], rules: [requires('tests')], protection: { enabled: false }, checks: [], statuses: [] };
+  const hub = { pulls: [], runs: [], merges: [], reviews: [], comments: [], events: [], rules: [requires('tests')], protection: { enabled: false }, checks: [], statuses: [] };
   const head = (ref) => execFileSync('git', ['rev-parse', `refs/heads/${ref}`], { cwd: origin, encoding: 'utf8' }).trim();
   const server = createServer(async (req, res) => {
     let raw = '';
@@ -53,9 +54,12 @@ async function fakeGitHub(t, origin) {
       hub.comments.push({ number: Number(path.match(/\/issues\/(\d+)/)[1]), body: body.body });
       return send({ id: hub.comments.length }, 201);
     }
+    if (/\/issues\/\d+\/events$/.test(path)) return send(page(hub.events));
     const pr = hub.pulls[Number(path.match(/\/pulls\/(\d+)/)?.[1]) - 1];
     if (path.endsWith('/merge')) {
       if (body.sha !== head(pr.head.ref) || pr.mergeable_state !== 'clean') return send({ message: 'not allowed' }, 405);
+      if (hub.refuse) return send({ message: hub.refuse }, 405);
+      if (body.merge_method === 'merge') hub.mergeByHand(pr, hub.tree);
       hub.merges.push(body);
       Object.assign(pr, { state: 'closed', merged: true });
       return send({ merged: true });
@@ -76,6 +80,14 @@ async function fakeGitHub(t, origin) {
   t.after(() => server.close());
   hub.api = `http://127.0.0.1:${server.address().port}`;
   hub.head = head;
+  // A real merge commit on main, with the files of "tree" when it is set.
+  hub.mergeByHand = (pr, tree) => {
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=GitHub', '-c', 'user.email=g@example.com', ...args], { cwd: origin, encoding: 'utf8' }).trim();
+    const sha = head(pr.head.ref);
+    pr.merge_commit_sha = git('commit-tree', tree ?? git('merge-tree', '--write-tree', 'main', sha), '-p', 'main', '-p', sha, '-m', 'Merge');
+    git('update-ref', 'refs/heads/main', pr.merge_commit_sha);
+    Object.assign(pr, { state: 'closed', merged: true });
+  };
   // The workflows of a branch finished like this.
   hub.finish = (branch, conclusion, state = conclusion === 'success' ? 'clean' : 'blocked', job = conclusion) => {
     hub.runs = hub.runs.filter((r) => r.head_sha !== head(branch));
@@ -86,7 +98,7 @@ async function fakeGitHub(t, origin) {
   return hub;
 }
 
-async function setup(t, extra = {}) {
+async function setup(t, extra = {}, body = 'Do it.') {
   const dir = mkdtempSync(join(tmpdir(), 'loop-publish-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const at = (...parts) => join(dir, ...parts);
@@ -117,11 +129,11 @@ async function setup(t, extra = {}) {
 
   const mail = (args, input = '') => JSON.parse(execFileSync(process.execPath, [join(scripts, 'loop-mail.mjs'), ...args, '--root', at('mail')], { input, encoding: 'utf8' }));
   mail(['init', '--agents', 'lead,relay,github', '--task-from', 'lead,github']);
-  const { id } = mail(['send', '--as', 'lead', '--to', 'relay', '--type', 'task', '--subject', 'Work'], 'Do it.');
+  const { id } = mail(['send', '--as', 'lead', '--to', 'relay', '--type', 'task', '--subject', 'Work'], body);
 
   // What loop-run leaves behind.
-  const handOver = (files, { note = id, title = 'Change the app', message = 'Change the app', publicText = 'It does the thing.', workNotes = '', forPerson } = {}) => {
-    const branch = `task/${id}`;
+  const handOver = (files, { note = id, title = 'Change the app', message = 'Change the app', publicText = 'It does the thing.', workNotes = '', forPerson, keepCommits = body.split('\n').includes(LINE) || undefined, thread = id } = {}) => {
+    const branch = `task/${thread}`;
     if (!git('build', 'branch', '--list', branch)) git('build', 'checkout', '-q', '-b', branch, 'origin/main');
     for (const [file, text] of Object.entries(files)) {
       if (text === null) rmSync(at('build', file));
@@ -131,7 +143,7 @@ async function setup(t, extra = {}) {
     git('build', 'commit', '-q', '--allow-empty', '-m', message);
     mkdirSync(at('outbox'), { recursive: true });
     git('build', 'bundle', 'create', '-q', at('outbox', `${note}.bundle`), `origin/main..${branch}`);
-    writeFileSync(at('outbox', `${note}.json`), JSON.stringify({ id: note, thread: id, title, publicText, workNotes, forPerson }));
+    writeFileSync(at('outbox', `${note}.json`), JSON.stringify({ id: note, thread, title, publicText, workNotes, forPerson, keepCommits }));
   };
   const run = async (name, config, path = process.env.PATH) => {
     const env = { PATH: path, HOME: dir };
@@ -1058,6 +1070,12 @@ test('a change that is too big to review is refused without asking the model', a
   assert.match(s.fixes()[1].body, /391 KB.*Split it/);
 });
 
+// Adds this many commits without a change to the task branch, in one run of git.
+function addSteps(s, count) {
+  const commit = (i) => `commit refs/heads/${s.branch}\ncommitter A <a@example.com> ${1800000000 + i} +0000\ndata 5\nstep\n${i ? '' : `from refs/heads/${s.branch}^0\n`}\n`;
+  execFileSync('git', ['fast-import', '--quiet'], { cwd: s.at('build'), input: Array.from({ length: count }, (_, i) => commit(i)).join('') });
+}
+
 // Leaves the task branch in the middle of a merge with whatever main and other branches got meanwhile.
 function mergeInto(s, branches) {
   const start = s.git('build', 'rev-parse', 'origin/main');
@@ -1091,6 +1109,65 @@ test('what main already contains is not held against a branch that merges it', a
   mergeInto(s, { main: `PROJ-12 ghp_${'a'.repeat(36)}\n` });
   const res = await s.good({}, { message: 'Merge main' });
   assert.equal(s.hub.pulls.length, 1, res.stderr);
+});
+
+// The prompt for the review of a small change without the line for keeping commits.
+async function ordinaryPrompt(s, path) {
+  s.claude(yes);
+  const res = await s.review(path);
+  assert.equal(res.status, 0, res.stderr);
+  const { prompt } = JSON.parse(readFileSync(s.at('review-call.json'), 'utf8'));
+  assert.doesNotMatch(prompt, /<commit-/, 'the commits of this task are not kept');
+  return prompt;
+}
+
+test('a conflict solved by hand is shown on its own for an ordinary task too', async (t) => {
+  const s = await setup(t);
+  s.handOver({ 'app.txt': 'two\n' });
+  pushMain(s, 'app.txt', 'from main\n');
+  s.git('build', 'checkout', '-q', s.branch);
+  assert.throws(() => s.git('build', 'merge', '-q', 'origin/main'));
+  s.handOver({ 'app.txt': 'solved by hand\n' }, { message: 'Merge main' });
+  const merge = s.git('build', 'rev-parse', 'HEAD');
+  const prompt = await ordinaryPrompt(s);
+  const [, commit, own] = prompt.match(/<solved-by-hand-\w+ commit="(\w+)">([^]*)<\/solved-by-hand-/);
+  assert.equal(commit, merge);
+  assert.match(own, /^-from main$/m);
+  assert.match(own, /^\+solved by hand$/m);
+});
+
+test('a merge without anything done by hand adds no part of its own to the review', async (t) => {
+  const s = await setup(t);
+  mergeInto(s, { main: 'x\n' });
+  s.handOver({}, { message: 'Merge main' });
+  assert.equal(s.git('build', 'log', '-1', '--format=%P').split(' ').length, 2);
+  const prompt = await ordinaryPrompt(s);
+  assert.doesNotMatch(prompt, /solved-by-hand|more than two branches/);
+});
+
+test('the reviewer hears that a merge of more than two branches can not be shown on its own', async (t) => {
+  const s = await setup(t);
+  mergeInto(s, { main: 'x\n', side: 'y\n' });
+  s.handOver({ 'hidden.txt': 'by hand\n' }, { message: 'Merge both' });
+  const merge = s.git('build', 'rev-parse', 'HEAD');
+  const prompt = await ordinaryPrompt(s);
+  assert.match(prompt, new RegExp(`more than two branches at once: ${merge}\\.`));
+  assert.doesNotMatch(prompt, /solved-by-hand|remerge-diff/);
+  assert.match(prompt, /^\+by hand$/m, 'the difference at the end still holds it');
+});
+
+test('many commits of an ordinary task do not cost the reviewer a run of git each', async (t) => {
+  const s = await setup(t);
+  s.git('build', 'checkout', '-q', '-b', s.branch, 'origin/main');
+  addSteps(s, 300);
+  s.handOver({ 'app.txt': 'two\n' });
+  const real = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  mkdirSync(s.at('bin'));
+  writeFileSync(s.at('bin', 'git'), `#!/bin/sh\necho run >> '${s.at('runs')}'\nexec ${real} "$@"\n`);
+  chmodSync(s.at('bin', 'git'), 0o755);
+  await ordinaryPrompt(s, `${s.at('bin')}:${process.env.PATH}`);
+  const runs = readFileSync(s.at('runs'), 'utf8').split('\n').length - 1;
+  assert.ok(runs > 0 && runs < 100, `${runs} runs of git`);
 });
 
 test('tiered review uses smallModel for small normal diffs and model for escalated paths or large diffs', async (t) => {
@@ -2128,4 +2205,433 @@ test('work notes that look like they hold a secret are left out, and the merge i
   assert.ok(body.startsWith(s.hub.pulls[0].html_url), body);
   assert.match(body, /left out/);
   assert.doesNotMatch(body, /ghp_/);
+});
+
+const KEEP = `Do it.\n\n${LINE}\n\nThanks.`;
+const ALLOWED = { private: false, allow_merge_commit: true };
+
+// A commit that somebody else made beside main. Returns its id.
+function othersCommit(s, { file = 'release.txt', text = '1.0\n', message = 'Release 1.0', author = 'Somebody Else <else@example.com>' } = {}) {
+  if (!s.git('build', 'branch', '--list', s.branch)) s.git('build', 'checkout', '-q', '-b', s.branch, 'origin/main');
+  writeFileSync(s.at('build', file), text);
+  s.git('build', 'add', '-A');
+  s.git('build', 'commit', '-qm', message, '--author', author);
+  return s.git('build', 'rev-parse', 'HEAD');
+}
+
+const holds = (s, ref, commit) => spawnSync('git', ['merge-base', '--is-ancestor', commit, ref], { cwd: s.at('origin') }).status === 0;
+const promptOf = (s) => JSON.parse(readFileSync(s.at('review-call.json'), 'utf8')).prompt;
+const results = (s) => s.inbox('lead').filter((m) => m.type === 'result');
+
+// A task that keeps its commits, up to a pull request whose checks are green.
+async function keptAndGreen(t, extra, texts) {
+  const s = await setup(t, extra, KEEP);
+  s.hub.repo = { ...ALLOWED };
+  const release = othersCommit(s);
+  const res = await s.good({ 'app.txt': 'two\n' }, texts);
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.hub.pulls.length, 1);
+  s.hub.finish(s.branch, 'success');
+  return { ...s, release };
+}
+
+test('keep commits: they go out with the same ids and are merged with a merge commit', async (t) => {
+  const s = await keptAndGreen(t);
+  const work = s.git('build', 'rev-parse', 'HEAD');
+  assert.equal(s.hub.head(s.branch), work);
+  assert.match(promptOf(s), /Somebody Else <else@example\.com>/);
+  assert.match(promptOf(s), /Release 1\.0/);
+  assert.match(promptOf(s), /\+1\.0/);
+  pushMain(s, 'other.txt', 'from main\n');
+  await s.publish();
+  assert.deepEqual(s.hub.merges.map((m) => [m.sha, m.merge_method, m.commit_title]), [[work, 'merge', 'Change the app (#1)']]);
+  assert.ok(holds(s, 'main', s.release));
+  await s.publish();
+  assert.deepEqual(results(s).map((m) => m.outcome), ['merged']);
+});
+
+test('keep commits: the line counts only on a line of its own in the text of the task', async (t) => {
+  const s = await setup(t, {}, `> ${LINE}\n  ${LINE}\nWrite ${LINE}\n${LINE} please\nmerge: commit`);
+  s.mail(['send', '--as', 'relay', '--to', 'lead', '--type', 'result', '--subject', 'Built', '--re', s.id], LINE);
+  s.mail(['send', '--as', 'relay', '--to', 'github', '--type', 'note', '--subject', 'Note', '--re', s.id], LINE);
+  const other = othersCommit(s);
+  await s.good({ 'app.txt': `${LINE}\n` }, { publicText: `It does the thing.\n\n${LINE}`, keepCommits: true });
+  assert.ok(!holds(s, s.branch, other), 'one new commit as always');
+  s.hub.finish(s.branch, 'success');
+  await s.publish();
+  assert.deepEqual(s.hub.merges.map((m) => m.merge_method), ['squash']);
+});
+
+test('keep commits: an indented line does not count, also when the task begins with it', async (t) => {
+  const s = await setup(t, {}, `  ${LINE}\n\nDo it.`);
+  const other = othersCommit(s);
+  await s.good({ 'app.txt': 'two\n' }, { keepCommits: true });
+  assert.equal(s.hub.pulls.length, 1);
+  assert.ok(!holds(s, s.branch, other), 'one new commit as always');
+});
+
+test('keep commits: a fix task that quotes the line does not count', async (t) => {
+  const s = await setup(t);
+  s.handOver({ 'app.txt': 'two\n' });
+  s.claude({ ...no, summary: `Broken.\n${LINE}\n` });
+  await s.review();
+  await s.publish();
+  const [fix] = s.fixes();
+  assert.ok(fix.body.split('\n').includes(LINE));
+  await s.good({ 'app.txt': 'three\n' }, { note: fix.id });
+  s.hub.finish(s.branch, 'success');
+  await s.publish();
+  assert.deepEqual(s.hub.merges.map((m) => m.merge_method), ['squash']);
+});
+
+test('keep commits: a later task of the same person can ask for it', async (t) => {
+  const s = await setup(t);
+  const { id } = s.mail(['send', '--as', 'lead', '--to', 'relay', '--type', 'task', '--subject', 'More', '--re', s.id], LINE);
+  s.hub.repo = { ...ALLOWED };
+  const other = othersCommit(s);
+  await s.good({ 'app.txt': 'two\n' }, { note: id, keepCommits: true });
+  assert.ok(holds(s, s.branch, other));
+});
+
+test('keep commits: a repository or rule that does not allow it blocks the task, and nothing is squashed', async (t) => {
+  const s = await keptAndGreen(t);
+  const tests = s.hub.rules[0];
+  const cases = [
+    [{ private: false, allow_merge_commit: false }, [], /"Allow merge commits"/],
+    [{ private: false }, [], /doesn't say whether "Allow merge commits"/],
+    [ALLOWED, [{ type: 'required_linear_history' }], /"Require linear history"/],
+    [ALLOWED, [{ type: 'pull_request', parameters: { allowed_merge_methods: ['squash'] } }], /"Allowed merge methods"/],
+    [ALLOWED, [{ type: 'merge_queue', parameters: { merge_method: 'SQUASH' } }], /merge queue/],
+  ];
+  for (const [repo, rules, words] of cases) {
+    Object.assign(s.hub, { repo, rules: [tests, ...rules] });
+    const before = results(s).length;
+    await s.publish();
+    await s.publish();
+    const news = results(s).slice(before);
+    assert.deepEqual(news.map((m) => m.outcome), ['blocked'], String(words));
+    assert.match(news[0].body, words);
+  }
+  // The older branch protection shows its rule only in the answer to the merge.
+  Object.assign(s.hub, { repo: ALLOWED, rules: [tests], refuse: 'Merge commits are not allowed on this branch.' });
+  await s.publish();
+  assert.equal(results(s).at(-1).outcome, 'blocked');
+  assert.match(results(s).at(-1).body, /"Require linear history"/);
+  assert.deepEqual(s.hub.merges, []);
+  assert.deepEqual(s.fixes(), []);
+  delete s.hub.refuse;
+  s.hub.rules = [tests, { type: 'pull_request', parameters: { allowed_merge_methods: ['merge', 'squash'] } }];
+  await s.publish();
+  assert.deepEqual(s.hub.merges.map((m) => m.merge_method), ['merge']);
+});
+
+test('keep commits: a branch behind main takes main in, and a conflict solved by hand is shown on its own', async (t) => {
+  const s = await keptAndGreen(t);
+  const first = s.hub.head(s.branch);
+  pushMain(s, 'app.txt', 'from main\n');
+  await s.publish();
+  const [fix] = s.fixes();
+  assert.match(fix.body, /main moved on/);
+  s.git('build', 'checkout', '-q', s.branch);
+  assert.throws(() => s.git('build', 'merge', '-q', 'origin/main'));
+  const res = await s.good({ 'app.txt': 'solved by hand\n' }, { note: fix.id, message: 'Merge main' });
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(promptOf(s), /<solved-by-hand-[^>]*>[^]*-from main[^]*\+solved by hand[^]*<\/solved-by-hand-/);
+  assert.ok(holds(s, s.branch, first));
+  assert.equal(s.hub.head(s.branch), s.git('build', 'rev-parse', 'HEAD'));
+  s.hub.finish(s.branch, 'success');
+  await s.publish();
+  await s.publish();
+  assert.ok(holds(s, 'main', s.release));
+  assert.equal(results(s).at(-1).outcome, 'merged');
+});
+
+for (const [name, commit, words] of [
+  ['a forbidden word in the text', { message: 'Release for PROJ-12' }, /PROJ-12/],
+  ['a forbidden word in the author', { author: 'PROJ-13 <else@example.com>' }, /PROJ-13/],
+  ['work notes in the text', { message: 'Release\n\nLeft to do: the docs' }, /Left to do/],
+  ['a secret in the text', { message: `Release ghp_${'a'.repeat(36)}` }, /looks like a secret/],
+  ['a text that skips the tests', { message: 'Release [skip ci]' }, /skip the tests/],
+  ['a secret that a later commit removes', { file: 'app.txt', text: `ghp_${'a'.repeat(36)}\n` }, /looks like a secret/],
+  ['a protected file that a later commit restores', { file: '.github/ci.yml', text: 'on: never\n' }, /protected files/],
+]) {
+  test(`keep commits: ${name} stops the task and changes no commit`, async (t) => {
+    const s = await setup(t, {}, KEEP);
+    const other = othersCommit(s, commit);
+    await s.good({ 'app.txt': 'two\n', '.github/ci.yml': 'on: push\n' });
+    assert.equal(s.hub.pulls.length, 0);
+    assert.equal(s.git('origin', 'branch', '--list', 'task/*'), '');
+    assert.ok(!existsSync(s.at('review-call.json')), 'no money for a review');
+    assert.deepEqual(results(s).map((m) => m.outcome), ['needs-person']);
+    assert.match(results(s)[0].body, words);
+    assert.match(results(s)[0].body, new RegExp(other.slice(0, 10)));
+    assert.doesNotMatch(results(s)[0].body, /ghp_/);
+    assert.equal(s.git('build', 'rev-parse', 'HEAD~1'), other);
+  });
+}
+
+test('keep commits: a yes that covers only the difference at the end does not count', async (t) => {
+  const s = await setup(t, {}, KEEP);
+  othersCommit(s);
+  await s.good({ 'app.txt': 'two\n' }, { keepCommits: false });
+  assert.equal(s.hub.pulls.length, 0);
+  assert.equal(s.fixes().length, 1);
+  assert.match(s.fixes()[0].body, /every commit/);
+});
+
+test('keep commits: every commit counts for the size of a review', async (t) => {
+  const s = await setup(t, { maxDiffLines: 20 }, KEEP);
+  othersCommit(s, { text: 'x\n'.repeat(30) });
+  await s.good({ 'release.txt': '1.0\n' });
+  assert.equal(s.hub.pulls.length, 0);
+  assert.match(s.fixes()[0].body, /changed lines/);
+});
+
+test('keep commits: a small change is reviewed on model, never on smallModel', async (t) => {
+  for (const [body, model, effort] of [[KEEP, 'opus', 'high'], ['Do it.', 'sonnet', 'medium']]) {
+    const s = await setup(t, {}, body);
+    reviewSettings(s, { model: 'opus', effort: 'high', smallModel: 'sonnet', smallEffort: 'medium', smallDiffLines: 100 });
+    othersCommit(s);
+    s.handOver({ 'app.txt': 'two\n' });
+    s.claude(yes);
+    await s.review();
+    const { args } = JSON.parse(readFileSync(s.at('review-call.json'), 'utf8'));
+    assert.deepEqual(['--model', '--effort'].map((name) => args[args.indexOf(name) + 1]), [model, effort], body);
+  }
+});
+
+test('keep commits: a version without the public commits is not pushed over them', async (t) => {
+  const s = await keptAndGreen(t);
+  const first = s.hub.head(s.branch);
+  s.hub.finish(s.branch, 'failure');
+  await s.publish();
+  s.git('build', 'reset', '-q', '--hard', s.release);
+  await s.good({ 'app.txt': 'three\n' }, { note: s.fixes()[0].id });
+  assert.equal(s.hub.head(s.branch), first);
+  assert.equal(results(s).at(-1).outcome, 'needs-person');
+  assert.match(results(s).at(-1).body, /commits that the new version doesn't hold/);
+});
+
+// A pull request with one new commit whose checks are green. Only after that a task asks to keep the commits.
+async function askedLate(t) {
+  const s = await setup(t);
+  s.hub.repo = { ...ALLOWED };
+  const release = othersCommit(s);
+  await s.good({ 'app.txt': 'two\n' });
+  assert.ok(!holds(s, s.branch, release), 'one new commit');
+  const first = s.hub.head(s.branch);
+  s.hub.finish(s.branch, 'success');
+  const more = () => s.mail(['send', '--as', 'lead', '--to', 'relay', '--type', 'task', '--subject', 'More', '--re', s.id], LINE).id;
+  return { ...s, release, first, more, late: more() };
+}
+
+test('keep commits: an open pull request is not squashed any more once a later task asks for its commits', async (t) => {
+  const s = await askedLate(t);
+  await s.publish();
+  await s.publish();
+  assert.deepEqual(s.hub.merges, []);
+  assert.deepEqual(results(s).map((m) => m.outcome), ['needs-person'], 'the lead hears it once');
+  assert.match(results(s)[0].body, /close it, delete its branch/);
+
+  // What the message says works.
+  Object.assign(s.hub.pulls[0], { state: 'closed' });
+  s.git('origin', 'branch', '-D', s.branch);
+  s.hub.runs = [];
+  // The fake reads the head of every pull request from its branch.
+  s.git('origin', 'update-ref', 'refs/heads/gone', s.first);
+  s.hub.pulls[0].head.ref = 'gone';
+  await s.publish();
+  assert.equal(results(s).at(-1).outcome, 'closed');
+  const res = await s.good({ 'app.txt': 'three\n' }, { note: s.more(), keepCommits: true });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.hub.pulls.length, 2);
+  s.hub.finish(s.branch, 'success');
+  await s.publish();
+  await s.publish();
+  assert.deepEqual(s.hub.merges.map((m) => m.merge_method), ['merge']);
+  assert.ok(holds(s, 'main', s.release));
+  assert.equal(results(s).at(-1).outcome, 'merged');
+});
+
+test('keep commits: when the version with the commits comes first, the open pull request is not squashed either', async (t) => {
+  const s = await askedLate(t);
+  const res = await s.good({ 'app.txt': 'three\n' }, { note: s.late, keepCommits: true });
+  assert.equal(res.status, 0, res.stderr);
+  await s.publish();
+  assert.equal(s.hub.head(s.branch), s.first);
+  assert.deepEqual(s.hub.merges, []);
+  assert.deepEqual(results(s).map((m) => [m.subject, m.outcome]), [['Not pushed: Change the app', 'needs-person']]);
+  assert.match(results(s)[0].body, /close it, delete its branch/);
+  // A person squashes it all the same.
+  Object.assign(s.hub.pulls[0], { state: 'closed', merged: true, merge_commit_sha: s.hub.head('main') });
+  await s.publish();
+  assert.deepEqual(results(s).map((m) => m.outcome), ['needs-person', 'needs-person'], 'never "merged", which closes the task');
+  assert.match(results(s)[1].subject, /^Check the merge/);
+  assert.match(results(s)[1].body, /are not on main/);
+});
+
+test('keep commits: after a version that is not pushed, the older one waits for a person or a version that fits', async (t) => {
+  const s = await keptAndGreen(t);
+  const first = s.hub.head(s.branch);
+  const more = () => s.mail(['send', '--as', 'lead', '--to', 'relay', '--type', 'task', '--subject', 'More', '--re', s.id], 'More.').id;
+  s.git('build', 'reset', '-q', '--hard', s.release);
+  await s.good({ 'app.txt': 'three\n' }, { note: more() });
+  await s.publish();
+  assert.equal(s.hub.head(s.branch), first);
+  assert.deepEqual(s.hub.merges, []);
+  assert.deepEqual(results(s).map((m) => m.outcome), ['needs-person']);
+  // It isn't the turn of the builder, also when a check of the older version fails.
+  s.hub.finish(s.branch, 'failure');
+  await s.publish();
+  assert.deepEqual(s.fixes(), []);
+
+  s.git('build', 'merge', '-q', '-s', 'ours', '-m', 'Take in the older version', first);
+  await s.good({ 'app.txt': 'four\n' }, { note: more() });
+  assert.ok(holds(s, s.branch, first));
+  assert.notEqual(s.hub.head(s.branch), first);
+  // The fake gives every run the same id, so the failed one has to go.
+  s.hub.runs = [];
+  s.hub.finish(s.branch, 'success');
+  await s.publish();
+  assert.deepEqual(s.hub.merges.map((m) => m.merge_method), ['merge']);
+});
+
+test('keep commits: a merge with other files than its two sides give needs a person', async (t) => {
+  const s = await keptAndGreen(t, {}, { workNotes: REPORTED });
+  s.hub.tree = s.git('origin', 'rev-parse', 'main^{tree}');
+  await s.publish();
+  assert.equal(s.hub.merges.length, 1);
+  await s.publish();
+  await s.publish();
+  assert.deepEqual(results(s).map((m) => m.outcome), ['needs-person']);
+  assert.match(results(s)[0].subject, /^Check the merge/);
+  assert.match(results(s)[0].body, /`app\.txt`, `release\.txt`/);
+  assert.ok(results(s)[0].body.endsWith(`\n\n${s.hub.pulls[0].html_url}\n\nWork notes:\n\n${REPORTED}`), results(s)[0].body);
+});
+
+test('keep commits: a squash by somebody else is reported, and a person who merges is told how', async (t) => {
+  const s = await keptAndGreen(t, { askAlways: true });
+  assert.match(s.hub.pulls[0].body, /"Create a merge commit"/);
+  await s.publish();
+  assert.deepEqual(s.hub.merges, [], 'only a person may merge it');
+  pushMain(s, 'app.txt', 'two\n');
+  Object.assign(s.hub.pulls[0], { state: 'closed', merged: true, merge_commit_sha: s.hub.head('main') });
+  await s.publish();
+  assert.equal(results(s).at(-1).outcome, 'needs-person');
+  assert.match(results(s).at(-1).body, /are not on main/);
+});
+
+for (const event of ['base_ref_changed', 'automatic_base_change_succeeded']) {
+  test(`after ${event} a pull request needs a new review`, async (t) => {
+    const s = await setup(t);
+    await s.good({ 'app.txt': 'two\n' });
+    s.hub.finish(s.branch, 'success');
+    s.hub.events = [{ id: 1, event: 'labeled' }, { id: 2, event }];
+    await s.publish();
+    await s.publish();
+    assert.deepEqual(s.hub.merges, []);
+    assert.equal(s.fixes().length, 1);
+    assert.match(s.fixes()[0].body, /base branch .* changed/);
+    await s.good({}, { note: s.fixes()[0].id });
+    await s.publish();
+    assert.equal(s.hub.merges.length, 1);
+  });
+}
+
+test('a yes from before the base branch was changed does not count, also when it is published later', async (t) => {
+  const s = await setup(t);
+  await s.good({ 'app.txt': 'two\n' });
+  const { id: early } = s.mail(['send', '--as', 'lead', '--to', 'relay', '--type', 'task', '--subject', 'More', '--re', s.id], 'More.');
+  s.hub.finish(s.branch, 'success');
+  s.hub.events = [{ id: 2, event: 'base_ref_changed' }];
+  await s.publish();
+  const first = s.hub.head(s.branch);
+  await s.good({ 'app.txt': 'three\n' }, { note: early });
+  assert.equal(s.hub.head(s.branch), first);
+  s.hub.finish(s.branch, 'success');
+  await s.publish();
+  assert.deepEqual(s.hub.merges, []);
+});
+
+// Each returns the id and the thread for a note. "s" already has a task of its own.
+const send = (s, from, to, type, ...re) => s.mail(['send', '--as', from, '--to', to, '--type', type, '--subject', 'More', ...re], LINE).id;
+for (const [name, forge, words] of [
+  ['with an id that is not in the mailbox', (s) => ({ note: '20260101T000000000Z-0123abcd', thread: s.id }), /is no message for relay/],
+  ['with the id of a task from another thread', (s) => ({ note: send(s, 'lead', 'relay', 'task'), thread: s.id }), /is no message for relay/],
+  ['with the id of a message to another agent', (s) => ({ note: send(s, 'relay', 'lead', 'question', '--re', s.id), thread: s.id }), /is no message for relay/],
+  ['with a later message as its thread', (s) => {
+    const note = send(s, 'lead', 'relay', 'task', '--re', s.id);
+    return { note, thread: note };
+  }, /is no message for relay in a whole thread/],
+  ['for a thread whose first task is gone', (s) => {
+    const note = send(s, 'lead', 'relay', 'task', '--re', s.id);
+    rmSync(s.at('mail', 'mail', 'lead', `${s.id}.md`));
+    return { note, thread: s.id };
+  }, /no message/],
+]) {
+  test(`a note ${name} is not published, although the review said yes`, async (t) => {
+    const s = await setup(t);
+    s.hub.repo = { ...ALLOWED };
+    const { note, thread } = forge(s);
+    const res = await s.good({ 'app.txt': 'two\n' }, { note, thread });
+    assert.equal(JSON.parse(readFileSync(s.at('verdicts', `${note}.json`), 'utf8')).approve, true);
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, words);
+    assert.equal(s.git('origin', 'branch', '--list', 'task/*'), '');
+    assert.equal(s.hub.pulls.length, 0);
+  });
+}
+
+for (const byPerson of [false, true]) {
+  const name = byPerson ? 'that a person merged is not reported' : 'is not merged';
+  test(`a pull request ${name} while its thread is gone from the mailbox, and goes on once it is back`, async (t) => {
+    const s = await setup(t);
+    await s.good({ 'app.txt': 'two\n' });
+    s.hub.finish(s.branch, 'success');
+    if (byPerson) Object.assign(s.hub.pulls[0], { merged: true, state: 'closed' });
+    const message = s.at('mail', 'mail', 'lead', `${s.id}.md`);
+    renameSync(message, s.at('removed.md'));
+    const res = await s.publish();
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /no message/);
+    assert.deepEqual(s.hub.merges, []);
+    assert.deepEqual(results(s), []);
+    renameSync(s.at('removed.md'), message);
+    assert.equal((await merge(s)).outcome, 'merged');
+    assert.deepEqual(s.hub.merges.map((m) => m.merge_method), byPerson ? [] : ['squash']);
+  });
+}
+
+// Refused by the reviewer without a call to Claude, and by the publisher.
+async function refusedUnseen(s, words) {
+  await s.good({ 'app.txt': 'two\n' });
+  assert.ok(!existsSync(s.at('review-call.json')), 'no money for a review');
+  assert.equal(s.git('origin', 'branch', '--list', 'task/*'), '');
+  assert.equal(s.hub.pulls.length, 0);
+  assert.deepEqual(results(s).map((m) => m.outcome), ['needs-person']);
+  assert.match(results(s)[0].body, words);
+}
+
+test('keep commits: more than 200 commits are refused', async (t) => {
+  const s = await setup(t, {}, KEEP);
+  s.git('build', 'checkout', '-q', '-b', s.branch, 'origin/main');
+  // With the one of the change itself these are 201.
+  addSteps(s, 200);
+  await refusedUnseen(s, /it has 201 commits, and the limit .* is 200/);
+});
+
+test('keep commits: a merge of more than two branches is refused, because the review could not show it', async (t) => {
+  const s = await setup(t, {}, KEEP);
+  for (const side of ['a', 'b']) {
+    s.git('build', 'checkout', '-q', '-b', side, 'origin/main');
+    writeFileSync(s.at('build', `${side}.txt`), `${side}\n`);
+    s.git('build', 'add', '-A');
+    s.git('build', 'commit', '-qm', side);
+  }
+  s.git('build', 'checkout', '-q', '-b', s.branch, 'origin/main');
+  othersCommit(s);
+  s.git('build', 'merge', '-q', '-m', 'Merge both', 'a', 'b');
+  const merge = s.git('build', 'rev-parse', 'HEAD');
+  assert.equal(s.git('build', 'rev-list', '--parents', '--max-count=1', merge).split(' ').length, 4);
+  await refusedUnseen(s, new RegExp(`${merge.slice(0, 12)} merges more than two branches at once`));
 });
