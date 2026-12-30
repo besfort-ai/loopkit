@@ -202,14 +202,6 @@ async function runChecks(config, tree, thread, state, result, round = 1) {
   const unchanged = !isMerging(cwd) && git(cwd, ['diff', '--cached', '--quiet', '--merge-base', baseRef(config)]).ok && mustGit(cwd, ['rev-list', '--count', `${baseRef(config)}..HEAD`]) === '0';
   const unfit = !unchanged && textProblem(result);
   if (unfit) return `The change can't be published because ${unfit}. What is not for the commit and the pull request belongs in workNotes.`;
-  // Reject oversized diffs before running checks or handing over, so the builder trims within its own attempt.
-  if (!unchanged && config.maxDiffLines > 0) {
-    const limit = config.maxDiffLines + (round > 1 ? config.fixGraceLines : 0);
-    const lines = changedLineCount(added);
-    if (lines > limit) {
-      return `The change has ${lines} changed lines, above the limit of ${limit}. Trim or split it into a smaller change before handing it over.`;
-    }
-  }
   // What an earlier check left is out of date now.
   rmSync(checkLog(config, thread), { force: true });
   delete state.logNote;
@@ -223,6 +215,14 @@ async function runChecks(config, tree, thread, state, result, round = 1) {
       const full = /no space left on device/i.test(output) && lowDisk(config);
       if (full) throw new DiskFull(full);
       return noteFailure(config, thread, state, check, why, output);
+    }
+  }
+  // Reject oversized diffs before handing over to outbox, so the builder trims within its own attempt.
+  if (!unchanged && config.maxDiffLines > 0) {
+    const limit = config.maxDiffLines + (round > 1 ? config.fixGraceLines : 0);
+    const lines = changedLineCount(added);
+    if (lines > limit) {
+      return `The change has ${lines} changed lines, above the limit of ${limit}. Trim or split it into a smaller change before handing it over.`;
     }
   }
   return '';
