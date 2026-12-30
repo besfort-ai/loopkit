@@ -179,9 +179,9 @@ Every message of type `result` from `loop-run` and `loop-publish` has a header f
 | `merged` | `loop-publish` | The pull request is merged and nothing is left. |
 | `merged-needs-person` | `loop-publish` | The pull request is merged, but the task is not finished: a person still has to do what the report says. Don't close the task on it. |
 | `closed` | `loop-publish` | The pull request is closed without merging. |
-| `waiting` | `loop-publish` | Not merged yet. The publisher keeps watching. |
+| `waiting` | `loop-publish` | Not merged yet. The publisher keeps watching. With the subject `Settled` it takes back [an earlier message about another commit](#another-commit-on-the-pull-request). |
 | `blocked` | `loop-publish` | Not merged, because a setting on GitHub doesn't allow the merge commit the task asks for. The report names the setting. The publisher keeps watching and merges when it is changed. |
-| `needs-person` | `loop-run`, `loop-publish` | A person has to act: there is no change to publish but something left for a person, or the change is not published or not pushed, only a person may merge it, someone else changed it, or it needs a look. With the subject `Check the merge` the pull request is merged already, but [its commits or files are not what they should be](#keep-the-commits), and nothing follows. If there is a pull request, the publisher keeps watching it, so `merged` or `closed` can still follow. |
+| `needs-person` | `loop-run`, `loop-publish` | A person has to act: there is no change to publish but something left for a person, or the change is not published or not pushed, only a person may merge it, someone else changed it, GitHub keeps showing an earlier commit of it, or it needs a look. With the subject `Check the merge` the pull request is merged already, but [its commits or files are not what they should be](#keep-the-commits), and nothing follows. If there is a pull request, the publisher keeps watching it, so `merged` or `closed` can still follow. |
 
 ### What a result says
 
@@ -228,6 +228,15 @@ Once all workflow runs of the commit are completed, the publisher looks at the r
 A private repository on GitHub's free plan can't have rules, and GitHub says so when it is asked for them. Then the names in `requiredChecks` count alone, for example `"requiredChecks": ["test"]`, and without a name nothing is merged there. GitHub doesn't hold a merge back in such a repository, so name every check that has to be green.
 
 A check that isn't a job of a GitHub Actions workflow needs a token that can also read checks and commit statuses. GitHub doesn't offer the permission for checks on fine-grained personal tokens. The token of a GitHub App can have it. With a token that can't read them, such a check counts as missing, and the lead is told once.
+
+### Another commit on the pull request
+
+The publisher compares the newest commit that GitHub shows for a pull request with the one it pushed last. When they differ, nothing is merged:
+
+- **A commit it pushed itself before.** Right after a push GitHub can still answer with the commit before it. Nobody gets a message, and the next round looks again. In the fifth such round in a row the lead gets `needs-person` once, with both commits. A newer version of a change that is left to a person isn't pushed as long as it is like that.
+- **Any other commit.** Somebody else pushed it, and the review doesn't cover it. The lead gets `needs-person` at once, except when the pull request is already [left to a person](#leave-the-merge-to-a-person).
+
+When GitHub shows the expected commit after such a message, the publisher goes on by itself and the lead gets a result with the subject `Settled`. Its outcome is `waiting`, or `needs-person` when only a person may merge the pull request.
 
 ### Keep the commits
 
