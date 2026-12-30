@@ -23,10 +23,10 @@ The builder hands over its texts in fields of their own, besides the title:
 | Field | What it holds | Where it goes |
 | --- | --- | --- |
 | `publicText` | For somebody who reads the code: what changed and why, what a reader has to know such as a change that breaks something, and one or two lines on the tests. At most 1,500 characters. | The commit, the pull request, the outbox note and the report |
-| `workNotes` | What didn't run and why, what is left, patches for somebody else, anything about the machine. | The outbox note and the report, never anything public |
+| `workNotes` | What didn't run and why, what is left, patches for somebody else, anything about the machine. | The outbox note, the report and the result of a merge, never anything public |
 | `forPerson` | What a person has to do before the task is finished: a patch for a file the agent may not change, a setting, a key, a trial that needs another machine. Not a wish or an idea. At most 4,000 characters. Empty when there is nothing. | The outbox note, the report and the reviewer, never anything public |
 
-The note in the outbox has the fields `title`, `publicText`, `workNotes` and `forPerson`. A note without `forPerson`, or a pull request opened from one, counts as nothing left. The report in the mailbox is the public text, followed by the work notes under the line `Work notes:` and by `forPerson` under the line `For a person:`. Work notes longer than 15,000 characters are cut, and `forPerson` at 4,000. The report of a task that is parked after its last attempt was refused begins with the reason. The refused text follows, with its public text cut at the limit, or is left out when it holds something that looks like a secret. When the last attempt failed without an answer, such as a run that took too long, there is only that reason. What is there of the work follows, see [below](#unfinished-work).
+The note in the outbox has the fields `title`, `publicText`, `workNotes` and `forPerson`. A note without `forPerson`, or a pull request opened from one, counts as nothing left. The report in the mailbox is the public text, followed by the work notes under the line `Work notes:` and by `forPerson` under the line `For a person:`. Work notes longer than 15,000 characters are cut, and `forPerson` at 4,000. Without a change the public text has no limit. A report that is then too long for one message of the mailbox is cut where the work notes end, a line says so, and `forPerson` follows whole. The report of a task that is parked after its last attempt was refused begins with the reason. The refused text follows, with its public text cut at the limit, or is left out when it holds something that looks like a secret. When the last attempt failed without an answer, such as a run that took too long, there is only that reason. What is there of the work follows, see [below](#unfinished-work).
 
 `loop-review` gets title and public text as what becomes public, and the work notes and `forPerson` apart from them. It refuses when the public text holds work notes or leaves out something a reader has to know, or when something is missing in `forPerson` or does not belong there. For a note without the field it is told that this is no reason to refuse. The secret check covers `forPerson` too.
 
@@ -179,6 +179,12 @@ Every message of type `result` from `loop-run` and `loop-publish` has a header f
 | `closed` | `loop-publish` | The pull request is closed without merging. |
 | `waiting` | `loop-publish` | Not merged yet. The publisher keeps watching. |
 | `needs-person` | `loop-run`, `loop-publish` | A person has to act: there is no change to publish but something left for a person, or the change is not published or not pushed, only a person may merge it, someone else changed it, or it needs a look. If there is a pull request, the publisher keeps watching it, so `merged` or `closed` can still follow. |
+
+### What a result says
+
+A result with the outcome `unchanged` holds the report of `loop-run` described under [Texts](#texts).
+
+A result with the outcome `merged` or `merged-needs-person` holds the link of the pull request, then for `merged-needs-person` what a person still has to do, and then the work notes under the line `Work notes:`. They are the notes of the last version that `loop-publish` pushed, not of one it refused, sent back or didn't push. Without work notes the line is left out. When all of it is too long for one message, it is cut at the end and a line says so. Work notes that look like they hold a secret are left out, and the message says that instead.
 
 A program that closes tasks closes them on `merged` or `unchanged` only, never on `merged-needs-person`. A value it doesn't know means that a person has to look, never that the task is finished. `loop-mail` does the same: it doesn't deliver a message with an unknown value, and `inbox` and `status` list it under `problems`. So update such a program, and every copy of `loop-mail` that reads the mailbox, before the programs that send a new value.
 

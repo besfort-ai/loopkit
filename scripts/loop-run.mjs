@@ -15,7 +15,7 @@ import { askClaude } from './lib/claude.mjs';
 import { LIMIT_SUBJECT, dayBudget, limitMessage } from './lib/day-budget.mjs';
 import { isDiskFull, lowDisk, wrote } from './lib/disk.mjs';
 import { ID, hasSecret, writeAtomic } from './lib/files.mjs';
-import { DIFF, Unavailable, baseRef, cleanEnv, fence, findForbidden, git, loadConfig, mail, mustGit, mustNetworkGit, networkGit, oneLine, run, sleep, stopOnSignal } from './lib/proc.mjs';
+import { DIFF, Unavailable, baseRef, cleanEnv, fence, findForbidden, fitReport, git, loadConfig, mail, mustGit, mustNetworkGit, networkGit, oneLine, run, sleep, stopOnSignal } from './lib/proc.mjs';
 import { MAX_PUBLIC_TEXT, textProblem } from './lib/public-text.mjs';
 import { SECRET, cleanSandboxStubs, commitSafe, continueFrom, keepWork, stagedHasSecret } from './lib/unfinished.mjs';
 import { readVisibility } from './lib/visibility.mjs';
@@ -43,9 +43,8 @@ const DEFAULTS = {
   minFreeGb: 2,
 };
 const REQUIRED = ['agent', 'mail', 'repo', 'work', 'outbox', 'reportTo'];
-// The note in the outbox and a message in the mailbox hold 64 KB at most.
+// The note in the outbox holds 64 KB at most.
 const MAX_WORK_NOTES = 15_000;
-const MAX_REPORT_BYTES = 60_000;
 const MAX_FOR_PERSON = 4_000;
 
 const RESULT_SCHEMA = {
@@ -70,13 +69,6 @@ const shorten = (text, max = MAX_WORK_NOTES) => (text.length > max ? `${text.sli
 function refusedText(result) {
   if (hasSecret(fullText(result))) return 'The last text of the builder is left out, because it holds something that looks like a secret.';
   return fullText({ ...result, publicText: shorten(result.publicText, MAX_PUBLIC_TEXT) });
-}
-
-// Cuts the text of the agent as far as needed, so that what the program itself reports always fits.
-function fitReport(before, text, after) {
-  const room = MAX_REPORT_BYTES - Buffer.byteLength(`${before}${after}`);
-  const cut = () => `${Buffer.from(text).subarray(0, room).toString().replace(/\ufffd+$/, '')}\n[The rest is cut.]`;
-  return [before, Buffer.byteLength(text) > room ? cut() : text, after].filter(Boolean).join('\n\n');
 }
 
 // Brings every branch, so that a task can begin from one without network or sign-in. Returns what went wrong.
@@ -490,7 +482,11 @@ async function handle(config, day, msg) {
         const refused = handOver(config, msg, tree, result);
         if (refused) return end('parked', `Parked: ${refused}`, result.title);
         const outcome = refused !== null ? 'built' : result.forPerson ? 'needs-person' : 'unchanged';
-        return end('done', result.title, fullText(result), outcome);
+        // Without a change the public text has no limit, so it may be too long for the mailbox. With one, every text
+        // has a limit and they fit together.
+        const forPerson = result.forPerson && `For a person:\n\n${result.forPerson}`;
+        const body = refused === null ? fitReport('', fullText({ ...result, forPerson: '' }), forPerson) : fullText(result);
+        return end('done', result.title, body, outcome);
       }
     } else {
       state.lastFailure = result.reason;

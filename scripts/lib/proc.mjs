@@ -12,6 +12,16 @@ export const sleep = (seconds) => new Promise((done) => setTimeout(done, seconds
 export const tail = (text) => (text.length > OUTPUT_TAIL ? text.slice(-OUTPUT_TAIL) : text);
 export const oneLine = (text) => text.replace(/\s+/g, ' ').trim().slice(0, 120);
 
+// A message of the mailbox holds 64 KB at most, with its header.
+const MAX_REPORT_BYTES = 60_000;
+
+// Puts a report together. "text" is cut as far as needed, so that "before" and "after" always fit.
+export function fitReport(before, text, after) {
+  const room = MAX_REPORT_BYTES - Buffer.byteLength(`${before}${after}`);
+  const cut = () => `${Buffer.from(text).subarray(0, room).toString().replace(/\ufffd+$/, '')}\n[The rest is cut.]`;
+  return [before, Buffer.byteLength(text) > room ? cut() : text, after].filter(Boolean).join('\n\n');
+}
+
 export function loadConfig(path, { defaults, required, paths }) {
   const config = { ...defaults, ...JSON.parse(readFileSync(path, 'utf8')) };
   const missing = required.filter((key) => !config[key]);

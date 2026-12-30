@@ -13,10 +13,10 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { writeAtomic } from './lib/files.mjs';
+import { hasSecret, writeAtomic } from './lib/files.mjs';
 import { github } from './lib/github.mjs';
 import { OUTBOX_DEFAULTS, changedFiles, cleanName, collect, fetchBase, inspect, isOutdated, mainChanged, matchesPath, meetingPoint, readRegular, unpack } from './lib/outbox.mjs';
-import { baseRef, git, loadConfig, mail, mustGit, mustNetworkGit, oneLine, sleep, stopOnSignal, tail } from './lib/proc.mjs';
+import { baseRef, fitReport, git, loadConfig, mail, mustGit, mustNetworkGit, oneLine, sleep, stopOnSignal, tail } from './lib/proc.mjs';
 import { findWorkNotes, textProblem } from './lib/public-text.mjs';
 import { askVisibility, readVisibility, writeVisibility } from './lib/visibility.mjs';
 
@@ -156,6 +156,8 @@ async function publish(config, gh, file, again) {
     if (open) await gh.rest('PATCH', `/pulls/${open.number}`, text);
     await mustNetworkGit(config, config.repo, ['push','--quiet', remote(config), `${sha}:refs/heads/${note.branch}`], gh.gitEnv());
     mustGit(config.repo, ['update-ref', publishedRef(note), sha]);
+    // This version is public now, also when the round fails before the end, so the report has to hold its notes.
+    if (open && saved.number === open.number) save(config, { ...saved, workNotes: note.workNotes });
     const { number } = open ?? (await gh.rest('POST', '/pulls', { ...text, head: note.branch, base: config.base }));
     if (config.reviewerTokenFile) {
       const reviewer = github(config, config.reviewerTokenFile);
@@ -163,7 +165,7 @@ async function publish(config, gh, file, again) {
       const keep = note.workNotes || note.forPerson || findWorkNotes(String(verdict.text ?? ''));
       await reviewer.rest('POST', `/pulls/${number}/reviews`, { commit_id: sha, event: 'APPROVE', body: String((!keep && verdict.text) || 'Approved by automated review.') });
     }
-    save(config, { number, thread: note.thread, id: note.id, ...text, sha, start: verdict.start, main: verdict.main, person: Boolean(forPerson), asked, forPerson: note.forPerson, private: verdict.private === true });
+    save(config, { number, thread: note.thread, id: note.id, ...text, sha, start: verdict.start, main: verdict.main, person: Boolean(forPerson), asked, forPerson: note.forPerson, workNotes: note.workNotes, private: verdict.private === true });
     return `pull request ${number}`;
   } finally {
     rmSync(bundle, { force: true });
@@ -270,13 +272,20 @@ async function leaveToPerson(config, gh, pr, now, forPerson) {
   return pr;
 }
 
+// What the builder wrote about the merged version, for reportTo alone. The mailbox refuses a message with a key
+// as a whole, and then the link and what is left for a person would be lost with it.
+function workNotes({ workNotes: notes }) {
+  if (!notes) return '';
+  return hasSecret(notes) ? 'The work notes are left out, because they hold something that looks like a secret.' : `Work notes:\n\n${notes}`;
+}
+
 async function follow(config, gh, pr) {
   const now = await gh.rest('GET', `/pulls/${pr.number}`);
   if (now.merged || now.state === 'closed') {
     let [subject, body, outcome] = now.merged ? ['Merged', now.html_url, 'merged'] : ['Closed without merging', now.html_url, 'closed'];
     // "merged" says that nothing is left, so it must not be used while a person has something to do.
     if (now.merged && pr.forPerson) [subject, body, outcome] = ['Merged, a person has to act', `${body}\n\nA person still has to:\n\n${pr.forPerson}`, 'merged-needs-person'];
-    tell(config, config.reportTo, 'result', pr.id, `${subject}: ${pr.title}`, body, outcome);
+    tell(config, config.reportTo, 'result', pr.id, `${subject}: ${pr.title}`, fitReport('', [body, now.merged && workNotes(pr)].filter(Boolean).join('\n\n'), ''), outcome);
     renameSync(prPath(config, pr.thread), join(config.state, 'closed', `${pr.thread}-${pr.number}.json`));
     return '';
   }

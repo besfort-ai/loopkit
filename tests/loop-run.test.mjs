@@ -13,13 +13,14 @@ const id = ['-c', 'user.name=test', '-c', 'user.email=test@example.com'];
 // A stand-in for Claude: each run takes the next step from plan.json and does what it says.
 const FAKE = `#!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { appendFileSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 const dir = ${'process.env.HOME'};
 const plan = JSON.parse(readFileSync(dir + '/plan.json', 'utf8'));
 const step = plan.shift();
 writeFileSync(dir + '/plan.json', JSON.stringify(plan));
 appendFileSync(dir + '/calls.jsonl', JSON.stringify({ pid: process.pid, args: process.argv.slice(2), prompt: readFileSync(0, 'utf8'), env: Object.keys(process.env) }) + '\\n');
 for (const [file, text] of Object.entries(step.write ?? {})) writeFileSync(file, text);
+for (const file of step.remove ?? []) rmSync(file);
 const pids = [process.pid];
 const idle = 'setInterval(() => {}, 1000);';
 const ready = 'require("fs").appendFileSync(process.env.HOME + "/ready", ".");';
@@ -813,6 +814,35 @@ test('a task without a change needs no public text', (t) => {
   s.run();
   assert.equal(s.reports()[0].outcome, 'unchanged');
   assert.match(s.reports()[0].body, /there already/);
+});
+
+test('a task without a change reports the work notes of its last try only', (t) => {
+  const first = { write: { 'new.txt': 'hi\n' }, out: answer('Adds new.txt.', 'Notes of the first try.') };
+  const second = { remove: ['new.txt'], out: answer('', 'Notes of the last try.') };
+  const s = setup(t, [first, second], { checks: ['test ! -e new.txt'] });
+  s.send();
+  s.run();
+  const [{ outcome, body }] = s.reports();
+  assert.equal(outcome, 'unchanged');
+  assert.equal(body, 'Work notes:\n\nNotes of the last try.');
+});
+
+test('a report of a task without a change that is too long is cut at the end and says so', (t) => {
+  const s = setup(t, [{ out: answer('€'.repeat(30_000), `${'€'.repeat(100)}beyond`) }], { checks: [] });
+  s.send();
+  s.run();
+  const [{ outcome, body }] = s.reports();
+  assert.equal(outcome, 'unchanged');
+  assert.match(body, /^€+\n\[The rest is cut\.\]$/);
+});
+
+test('a long report without a change is cut before what is left for a person', (t) => {
+  const s = setup(t, [{ out: answer('€'.repeat(30_000), '', 'Add the file', SETTING) }], { checks: [] });
+  s.send();
+  s.run();
+  const [{ outcome, body }] = s.reports();
+  assert.equal(outcome, 'needs-person');
+  assert.ok(body.endsWith(`€\n[The rest is cut.]\n\nFor a person:\n\n${SETTING}`), body.slice(-200));
 });
 
 test('very long work notes are cut, so that note and report still arrive', (t) => {

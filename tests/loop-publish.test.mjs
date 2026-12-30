@@ -27,6 +27,7 @@ async function fakeGitHub(t, origin) {
     const wrap = (key, list) => ({ total_count: hub.total ?? list.length, [key]: page(list) });
     const send = (data, status = 200) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(data));
     if (path.endsWith('/reviews') && req.method === 'POST') {
+      if (hub.onReview) return hub.onReview(send);
       if (!['Bearer tok', 'Bearer revtok'].includes(req.headers.authorization)) return send({ message: 'no' }, 401);
       const num = Number(path.match(/\/pulls\/(\d+)\/reviews$/)?.[1]);
       hub.reviews.push({ number: num, auth: req.headers.authorization, ...body });
@@ -2026,4 +2027,105 @@ test('a reviewer that keeps running notices that a change needs a new review', a
   await reviewedFor(false);
   await s.publish();
   assert.equal(s.hub.pulls.length, 1);
+});
+
+const REPORTED = 'The browser tests did not run.\nNext: try it with a real account.';
+
+// A red check sends the work back. The next version is handed over under the id of that task.
+async function sentBack(s) {
+  s.hub.finish(s.branch, 'failure');
+  await s.publish();
+  // The fake gives every run the same id, so the red one must not stay.
+  s.hub.runs = [];
+  return s.fixes().at(-1).id;
+}
+
+test('a merge tells the lead the work notes below the link', async (t) => {
+  const s = await setup(t);
+  await s.good({ 'app.txt': 'two\n' }, { workNotes: REPORTED });
+  const report = await merge(s);
+  assert.equal(report.outcome, 'merged');
+  assert.equal(report.body, `${s.hub.pulls[0].html_url}\n\nWork notes:\n\n${REPORTED}`);
+});
+
+test('the work notes come after what is left for a person', async (t) => {
+  const s = await setup(t);
+  await s.good({ 'app.txt': 'two\n' }, { workNotes: REPORTED, forPerson: SETTING });
+  const report = await merge(s);
+  assert.equal(report.outcome, 'merged-needs-person');
+  assert.equal(report.body, `${s.hub.pulls[0].html_url}\n\nA person still has to:\n\n${SETTING}\n\nWork notes:\n\n${REPORTED}`);
+});
+
+test('a merge without work notes says no more than the link', async (t) => {
+  const s = await setup(t);
+  await s.good({ 'app.txt': 'two\n' }, { workNotes: ' \n' });
+  assert.equal((await merge(s)).body, s.hub.pulls[0].html_url);
+});
+
+test('the work notes are those of the published version, not of a refused one before it', async (t) => {
+  const s = await setup(t);
+  s.handOver({ 'app.txt': 'bad\n' }, { workNotes: 'Notes of the refused try.' });
+  s.claude(no);
+  await s.review();
+  await s.publish();
+  await s.good({ 'app.txt': 'two\n' }, { workNotes: REPORTED, note: s.fixes()[0].id });
+  const { body } = await merge(s);
+  assert.ok(body.includes(REPORTED), body);
+  assert.doesNotMatch(body, /refused try/);
+});
+
+test('a later version that is published brings its own work notes', async (t) => {
+  const s = await setup(t);
+  await s.good({ 'app.txt': 'two\n' }, { workNotes: 'Notes of the first version.' });
+  await s.good({ 'app.txt': 'three\n' }, { workNotes: '', note: await sentBack(s) });
+  assert.equal((await merge(s)).body, s.hub.pulls[0].html_url);
+});
+
+test('a version that is not pushed does not bring its work notes', async (t) => {
+  const s = await forPerson(t);
+  await s.good({ 'app.txt': 'two\n', 'servers/web.txt': 'bigger\n' }, { workNotes: REPORTED, note: await sentBack(s) });
+  const note = await sentBack(s);
+  personCommits(s, 'app.txt', 'by hand\n');
+  await s.good({ 'app.txt': 'three\n' }, { workNotes: 'Notes of the version that stayed here.', note });
+  Object.assign(s.hub.pulls[0], { merged: true, state: 'closed' });
+  await s.publish();
+  const { body } = s.inbox('lead').at(-1);
+  assert.ok(body.includes(REPORTED), body);
+  assert.doesNotMatch(body, /stayed here/);
+});
+
+test('a version that was pushed brings its work notes, also when the round failed after the push', async (t) => {
+  const s = await setup(t, { reviewerTokenFile: 'token' });
+  await s.good({ 'app.txt': 'two\n' }, { workNotes: 'Notes of the first version.' });
+  const note = await sentBack(s);
+  s.hub.onReview = (send) => {
+    Object.assign(s.hub.pulls[0], { merged: true, state: 'closed' });
+    return send({ message: 'down' }, 502);
+  };
+  await s.good({ 'app.txt': 'three\n' }, { workNotes: REPORTED, note });
+  const { outcome, body } = s.inbox('lead').at(-1);
+  assert.equal(outcome, 'merged');
+  assert.ok(body.includes(REPORTED), body);
+  assert.doesNotMatch(body, /first version/);
+});
+
+test('work notes that are too long for one message are cut at the end, and the message says so', async (t) => {
+  const s = await setup(t);
+  // Three bytes each, and more than a message of the mailbox holds together with the rest.
+  await s.good({ 'app.txt': 'two\n' }, { workNotes: `first line\n${'€'.repeat(20_500)}beyond`, forPerson: '€'.repeat(1000) });
+  const { outcome, body } = await merge(s);
+  assert.equal(outcome, 'merged-needs-person');
+  assert.ok(body.startsWith(`${s.hub.pulls[0].html_url}\n\nA person still has to:`), body.slice(0, 200));
+  assert.match(body, /Work notes:\n\nfirst line\n€+\n\[The rest is cut\.\]$/);
+});
+
+test('work notes that look like they hold a secret are left out, and the merge is still reported', async (t) => {
+  const s = await setup(t);
+  await s.good({ 'app.txt': 'two\n' }, { workNotes: `The key is ghp_${'a'.repeat(36)}` });
+  const { outcome, subject, body } = await merge(s);
+  assert.equal(outcome, 'merged');
+  assert.match(subject, /^Merged: /);
+  assert.ok(body.startsWith(s.hub.pulls[0].html_url), body);
+  assert.match(body, /left out/);
+  assert.doesNotMatch(body, /ghp_/);
 });
