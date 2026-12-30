@@ -176,7 +176,7 @@ test('an unknown outcome, and an outcome on another type, are refused', (t) => {
   for (const outcome of ['finished', 'Merged', '', 'constructor', 'merged\nto: app']) {
     const res = run('relay', [...result, '--outcome', outcome], 'x');
     assert.equal(res.code, 1, outcome);
-    assert.match(res.err, /--outcome must be one of built, /);
+    assert.match(res.err, /--outcome must be one of built, unchanged, merged, merged-needs-person, closed, waiting, needs-person, parked$/m);
   }
   const res = run('project', [...task, '--outcome', 'merged'], 'x');
   assert.equal(res.code, 1);
