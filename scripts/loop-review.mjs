@@ -9,12 +9,13 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { beat } from './lib/beat.mjs';
 import { askClaude } from './lib/claude.mjs';
 import { LIMIT_SUBJECT, dayBudget, limitMessage } from './lib/day-budget.mjs';
 import { hasSecret, writeAtomic } from './lib/files.mjs';
 import { inspectCommits, newCommits, newMerges, readCommit } from './lib/keep-commits.mjs';
 import { OUTBOX_DEFAULTS, collect, inspect, meetingPoint, unpack } from './lib/outbox.mjs';
-import { DIFF, baseRef, fence, findForbidden, git, loadConfig, mail, mustGit, oneLine, sleep, stopOnSignal } from './lib/proc.mjs';
+import { DIFF, baseRef, fence, findForbidden, git, loadConfig, mail, mustGit, sleep, stopOnSignal } from './lib/proc.mjs';
 import { textProblem } from './lib/public-text.mjs';
 import { readVisibility } from './lib/visibility.mjs';
 
@@ -249,13 +250,15 @@ async function main() {
     day.mail = given.length === 3;
   }
   const seen = new Map();
+  // The first round can take as long as its reviews.
+  if (day.mail) beat(config, 'working', 'Starting');
   for (;;) {
     day.blocked = null;
     const failures = await pass(config, day, seen);
     // Says so when the reviews of this round have reached the limit for the day.
     checkDay(config, day);
     if (day.blocked) console.error(`${new Date().toISOString()} waiting: ${day.blocked.reason}`);
-    if (day.mail) mail(config, ['beat', '--state', day.blocked ? 'waiting' : 'idle', ...(day.blocked ? ['--note', oneLine(day.blocked.reason)] : [])]);
+    if (day.mail) beat(config, day.blocked ? 'waiting' : 'idle', day.blocked?.reason);
     if (values.once) process.exit(failures ? 1 : 0);
     await sleep(config.pollSeconds);
   }

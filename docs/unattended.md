@@ -182,6 +182,20 @@ It means that something was unavailable, and is not a failed attempt of the task
 - `loop-review` writes the error to its log, writes no verdict and tries again in its next round.
 - `loop-publish` shows `trouble` and the error in its status and tries again in its next round.
 
+## Sign of life
+
+`loop-run`, `loop-publish` and, with `maxDayUsd` and [a mailbox](#a-limit-for-one-day), `loop-review` write what they do into `status/<agent>.json` in the mailbox: `state`, `note` and the time `at`. `loop-mail status` shows it. The first one comes right after the start, with the state `working` and the note `Starting`.
+
+Until the state changes, the program repeats the last one with a new `at`, also while Claude, a check or a git command that uses the network runs, and while it waits. The time between two is `pollSeconds`, but at least 1 second and at most 55. So **a sign of life is normally not older than a minute. Take a program for dead or stuck when it is older than 5 minutes.** The time in between is for a slow disk, a large repository or a full disk that is cleaned up soon: work of the program itself, such as making a worktree or a bundle, holds the repeat back until it is done.
+
+- The repeat comes from the program itself, not from a helper. When the program has ended or hangs in its own code, `at` stays as it is. The last state stays too, so look at `at` first.
+- It says that the program runs, not that Claude or a check makes progress. `taskMinutes`, `checkMinutes`, `reviewMinutes` and `networkMinutes` limit those.
+- A repeat that can't be written, for example on a full disk, stops nothing. The log says so once and the program tries again. Until it works, `at` gets old although the program runs, so look at the free space before you restart it.
+- During a round, `loop-review` and `loop-publish` repeat the state of the round before. So does `loop-run` while it deletes old branches between two tasks.
+- With `--once` there is no repeat after the end, and the last state stays.
+
+`stale` in `loop-mail status` is true after `staleMinutes` in `mail.json`. The default is 30, for agents that write a sign of life only now and then. If all your agents are these programs, set it to 5.
+
 ## Results
 
 Every message of type `result` from `loop-run` and `loop-publish` has a header field `outcome`. A program that reads results goes by this field, not by the subject. `inbox` and `thread` return it.

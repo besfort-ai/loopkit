@@ -10,6 +10,7 @@
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs, stripVTControlCharacters } from 'node:util';
+import { beat } from './lib/beat.mjs';
 import { failureText } from './lib/check-output.mjs';
 import { askClaude } from './lib/claude.mjs';
 import { LIMIT_SUBJECT, dayBudget, limitMessage } from './lib/day-budget.mjs';
@@ -249,9 +250,6 @@ function report(config, msg, type, subject, body, outcome, always) {
   }
 }
 
-// Shows what the runner does. On a full disk the old state stays until the next time, which is no reason to stop.
-const beat = (config, state, note = '') => wrote(() => mail(config, ['beat', '--state', state, '--note', oneLine(note)]));
-
 // For what is outside and not the task's fault: says so, and waits a little longer each time.
 function waiter(config) {
   let seconds = config.retrySeconds;
@@ -398,6 +396,7 @@ async function handle(config, day, msg) {
         if (!(err instanceof Unavailable)) throw err;
         console.error(`${new Date().toISOString()} ${msg.id} ${err.message}`);
         await waitFor(err.message);
+        beat(config, 'working', msg.subject);
       }
     }
     let result;
@@ -460,6 +459,7 @@ async function handle(config, day, msg) {
       checkDay(config, day);
       if (result.kind !== 'unavailable') break;
       await waitFor(result.reason);
+      beat(config, 'working', msg.subject);
     }
     if (result.kind === 'over-budget') {
       const last = result.text ? refusedText({ publicText: result.text, workNotes: '' }) : state.lastText;
@@ -582,6 +582,8 @@ async function main() {
     }
   }
   const day = dayBudget(config, join(config.work, 'day-costs.run.json'));
+  // Removing old branches can take a while, and comes before the first look at a task.
+  beat(config, 'working', 'Starting');
   const removeOldBranches = branchCleaner(config, { fetch: fetchBranches, drop: dropWorktree });
   for (;;) {
     const full = lowDisk(config);
