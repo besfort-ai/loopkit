@@ -135,6 +135,7 @@ function reviewedCommit(config, note, sha, { start, at }) {
 async function publish(config, gh, file, from, { again, waiting, round }) {
   const { note, digest, bundle } = collect({ ...config, outbox: from.outbox }, file, join(config.state, 'incoming'));
   try {
+    if (round && !round.hasThread(note, from.agent)) return '';
     const keepCommits = keepsCommits(config, note);
     const work = await unpack(config, note, bundle);
     const problem = inspect(config, note, work) || (keepCommits && inspectCommits(config, work));

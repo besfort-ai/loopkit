@@ -399,7 +399,7 @@ The agent that takes over a build runs the code that the other one wrote, for ex
 
 ### Nobody reviews their own work
 
-`loop-publish` leaves out the agent whose outbox a change comes from, and everybody who worked on a task in its thread or in one that it goes on from, also if they gave it back. If nobody is left, the change isn't published, and the lead gets `needs-person` once. If the others are at their limit, the review waits for them. A change in the outbox of an agent that didn't have the task is refused, and the log says so.
+`loop-publish` leaves out the agent whose outbox a change comes from, and everybody who worked on a task in its thread or in one that it goes on from, also if they gave it back. If nobody is left, the change isn't published, and the lead gets `needs-person` once. If the others are at their limit, the review waits for them. A change in the outbox of an agent that didn't have the task is refused, and the log says so. The thread of a task comes from the mailbox, so a change whose note names another thread is refused in the same way.
 
 ### Who has it now
 
