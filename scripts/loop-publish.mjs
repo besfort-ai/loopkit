@@ -14,6 +14,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { beat } from './lib/beat.mjs';
 import { hasSecret, writeAtomic } from './lib/files.mjs';
 import { github } from './lib/github.mjs';
 import { asksToKeepCommits, inspectCommits, mergeCommitProblem, mergedProblem } from './lib/keep-commits.mjs';
@@ -518,7 +519,7 @@ async function pass(config, gh) {
     }
   }
   const state = failures.length ? 'trouble' : waiting.length ? 'waiting' : 'idle';
-  mail(config, ['beat', '--state', state, '--note', oneLine([...failures, ...waiting].join(' | '))]);
+  beat(config, state, [...failures, ...waiting].join(' | '));
   for (const failure of failures) console.error(`loop-publish: ${failure}`);
   return failures.length;
 }
@@ -539,6 +540,8 @@ async function main() {
   for (const dir of ['handled', 'closed']) mkdirSync(join(config.state, dir), { recursive: true });
   const gh = github(config);
   stopOnSignal(config);
+  // The first round can take a while, for example when GitHub is slow.
+  beat(config, 'working', 'Starting');
   for (;;) {
     const failures = await pass(config, gh);
     if (values.once) process.exit(failures ? 1 : 0);

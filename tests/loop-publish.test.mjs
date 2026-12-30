@@ -2770,6 +2770,83 @@ test('keep commits: a merge of more than two branches is refused, because the re
   await refusedUnseen(s, new RegExp(`${merge.slice(0, 12)} merges more than two branches at once`));
 });
 
+// Starts a program that goes on after its first round.
+function start(t, s, name, config, { path = process.env.PATH, flags = [] } = {}) {
+  const program = spawn(process.execPath, [...flags, join(scripts, name), '--config', s.at(config)], { env: { PATH: path, HOME: s.at() }, stdio: ['ignore', 'ignore', 'pipe'] });
+  let log = '';
+  program.stderr.on('data', (chunk) => (log += chunk));
+  const ended = new Promise((over) => program.on('close', over));
+  t.after(() => program.kill('SIGKILL'));
+  const until = async (ready) => {
+    for (const end = Date.now() + 20_000; !ready(); ) {
+      if (Date.now() > end) throw new Error('waited too long');
+      await new Promise((over) => setTimeout(over, 20));
+    }
+  };
+  const status = s.at('mail', 'status', 'github.json');
+  const shown = () => (existsSync(status) ? JSON.parse(readFileSync(status, 'utf8')) : null);
+  const stop = async () => {
+    program.kill('SIGTERM');
+    assert.equal(await ended, 0, log);
+  };
+  return { until, shown, stop, log: () => log };
+}
+
+// The program should show a sign of life while its first round lasts. Stops it after two repeats.
+async function repeats(t, s, name, config, busy, path) {
+  const { until, shown, stop } = start(t, s, name, config, { path });
+  await until(busy);
+  for (let i = 0; i < 2; i += 1) {
+    const { at } = shown();
+    await until(() => shown().at > at);
+    assert.equal(shown().state, 'working');
+  }
+  await stop();
+}
+
+test('the sign of life of the reviewer goes on during a review', async (t) => {
+  const s = await setup(t, { pollSeconds: 1 });
+  reviewSettings(s, { maxDayUsd: 5, agent: 'github', mail: 'mail', reportTo: 'lead' });
+  s.handOver({ 'app.txt': 'two\n' });
+  writeFileSync(s.at('claude.mjs'), `#!/usr/bin/env node
+import { writeFileSync } from 'node:fs';
+writeFileSync(process.env.HOME + '/reviewing', '');
+setInterval(() => {}, 1000);
+`);
+  chmodSync(s.at('claude.mjs'), 0o755);
+  await repeats(t, s, 'loop-review.mjs', 'review.json', () => existsSync(s.at('reviewing')));
+});
+
+test('the sign of life of the publisher goes on while git waits for the network', async (t) => {
+  const s = await setup(t, { pollSeconds: 1 });
+  s.handOver({ 'app.txt': 'two\n' });
+  s.claude(yes);
+  await s.review();
+  const git = hangingGit(t, s.at(), 'push');
+  await repeats(t, s, 'loop-publish.mjs', 'publish.json', () => git.helpers().length, git.path);
+});
+
+for (const [name, config] of [['loop-review.mjs', 'review.json'], ['loop-publish.mjs', 'publish.json']]) {
+  test(`${name} goes on when the disk is too full for its state, and shows it once there is room`, async (t) => {
+    const s = await setup(t, { pollSeconds: 1 });
+    reviewSettings(s, { maxDayUsd: 5, agent: 'github', mail: 'mail', reportTo: 'lead' });
+    // Renamed into place, because the program may be reading the file right now.
+    const setFree = (free) => {
+      writeFileSync(s.at('free.tmp'), JSON.stringify(free));
+      renameSync(s.at('free.tmp'), s.at('free.json'));
+    };
+    setFree({ writesFail: true });
+    const program = start(t, s, name, config, { flags: ['--import', new URL('./fake-disk.mjs', import.meta.url).href] });
+    // The first state, and those at the end of two rounds.
+    await program.until(() => program.log().split('could not write, will try again: ').length > 3);
+    assert.match(program.log(), /ENOSPC/);
+    assert.equal(program.shown(), null);
+    setFree({});
+    await program.until(() => program.shown()?.state === 'idle');
+    await program.stop();
+  });
+}
+
 test('follow-up round gets fixGraceLines buffer in loop-review', async (t) => {
   const s = await setup(t, { maxDiffLines: 10, fixGraceLines: 25 });
   // First round with > 10 changed lines is refused without calling the model.

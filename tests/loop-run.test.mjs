@@ -44,6 +44,12 @@ else console.log(JSON.stringify({ is_error: false, subtype: 'success', total_cos
 const done = (title = 'Add the file') => ({ structured_output: { state: 'done', title, publicText: 'Added it.', workNotes: '' } });
 const down = { is_error: true, terminal_reason: 'api_error', total_cost_usd: 0, result: "You've hit your session limit" };
 
+// The sign of life as it is in the mailbox right now, or null before the first one.
+function shown(s) {
+  const path = join(s.dir, 'mail', 'status', 'relay.json');
+  return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : null;
+}
+
 function setup(t, plan, extra = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'loop-run-'));
   const started = [];
@@ -74,13 +80,13 @@ function setup(t, plan, extra = {}) {
   mail(['init', '--agents', 'lead,relay,app,github', '--task-from', 'lead,github']);
   const send = (type = 'task', from = 'lead', more = []) =>
     mail(['send', '--as', from, '--to', 'relay', '--type', type, '--subject', 'Add new.txt', ...more], 'Please add it.');
-  const commandFor = (config) => [join(scripts, 'loop-run.mjs'), '--config', join(dir, config), '--once'];
+  const commandFor = (config, how = ['--once']) => [join(scripts, 'loop-run.mjs'), '--config', join(dir, config), ...how];
   const command = commandFor('run.json');
   const env = { PATH: process.env.PATH, HOME: dir, SOME_PRIVATE_THING: 'x' };
   const run = (path = env.PATH) => spawnSync(process.execPath, command, { encoding: 'utf8', env: { ...env, PATH: path } });
   // The same without waiting for the end.
-  const start = (flags = [], path = env.PATH, config = 'run.json') => {
-    const child = spawn(process.execPath, [...flags, ...commandFor(config)], { env: { ...env, PATH: path }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const start = (flags = [], path = env.PATH, config = 'run.json', how) => {
+    const child = spawn(process.execPath, [...flags, ...commandFor(config, how)], { env: { ...env, PATH: path }, stdio: ['ignore', 'pipe', 'pipe'] });
     started.push(child.pid);
     let stderr = '';
     let stdout = '';
@@ -99,7 +105,8 @@ function setup(t, plan, extra = {}) {
       await new Promise((over) => setTimeout(over, 20));
     }
   };
-  const calls = () => (existsSync(join(dir, 'calls.jsonl')) ? readFileSync(join(dir, 'calls.jsonl'), 'utf8').trim().split('\n').map(JSON.parse) : []);
+  // Only whole lines: the file can be there before its text is. The last part is what follows the last line break.
+  const calls = () => (existsSync(join(dir, 'calls.jsonl')) ? readFileSync(join(dir, 'calls.jsonl'), 'utf8').split('\n').slice(0, -1).map((line) => JSON.parse(line)) : []);
   const relay = () => mail(['status']).agents.relay;
   const reports = () => mail(['inbox', '--as', 'lead']).messages;
   return { dir, git, mail, send, run, start, until, calls, relay, reports };
@@ -264,8 +271,10 @@ test('a fetch that never answers is ended, and waiting for it is not an attempt'
   const git = hangingGit(t, s.dir, 'fetch');
   s.send();
   const runner = s.start([], git.path);
-  await s.until(() => s.relay().beat?.state === 'waiting');
-  assert.match(s.relay().beat.note, /^git fetch gave no answer within 0\.01 minutes/);
+  // Kept, because the state changes with each new try.
+  let beat;
+  await s.until(() => (beat = shown(s))?.state === 'waiting');
+  assert.match(beat.note, /^git fetch gave no answer within 0\.01 minutes/);
   assert.equal(s.calls().length, 0);
   git.answer();
   const { code, stderr } = await runner.ended;
@@ -1898,6 +1907,114 @@ test('two runners on one clone delete only the branches of their own tasks', asy
   await later(s, 101, 'app.json');
   assert.deepEqual(branches(s), [again.name]);
   assert.ok(relay.name !== again.name);
+});
+
+// Waits until the sign of life was written twice more, each time with the same state and note.
+async function repeated(s, state, note) {
+  for (let i = 0; i < 2; i += 1) {
+    const { at } = shown(s);
+    await s.until(() => shown(s).at > at);
+    assert.equal(shown(s).state, state);
+    assert.match(shown(s).note, note);
+  }
+}
+const OFTEN = { pollSeconds: 1 };
+
+test('the sign of life goes on while Claude works, and a stop ends it at once', async (t) => {
+  const s = setup(t, [{ hang: true }], OFTEN);
+  s.send();
+  const runner = s.start();
+  await s.until(() => s.calls().length === 1);
+  await repeated(s, 'working', /^Add new\.txt$/);
+  runner.kill('SIGTERM');
+  const { code, stderr } = await runner.ended;
+  assert.equal(code, 0, stderr);
+  const { at } = shown(s);
+  await new Promise((over) => setTimeout(over, 1500));
+  assert.equal(shown(s).at, at);
+});
+
+test('the sign of life goes on while a check runs', async (t) => {
+  const s = setup(t, [finished], { ...OFTEN, checks: ['touch "$HOME/checking"; while [ ! -e "$HOME/go" ]; do sleep 0.1; done'] });
+  s.send();
+  const runner = s.start();
+  await s.until(() => existsSync(join(s.dir, 'checking')));
+  await repeated(s, 'working', /^Add new\.txt$/);
+  writeFileSync(join(s.dir, 'go'), '');
+  const { code, stderr } = await runner.ended;
+  assert.equal(code, 0, stderr);
+  assert.equal(s.relay().done, 1);
+});
+
+test('the sign of life goes on while git waits for the network', async (t) => {
+  const s = setup(t, [finished], OFTEN);
+  const git = hangingGit(t, s.dir, 'fetch');
+  s.send();
+  const runner = s.start([], git.path);
+  await s.until(() => git.helpers().length);
+  await repeated(s, 'working', /^Add new\.txt$/);
+  runner.kill('SIGTERM');
+  assert.equal((await runner.ended).code, 0);
+});
+
+test('the sign of life goes on while a task waits for the usage limit', async (t) => {
+  const s = setup(t, [{ out: down }], { ...OFTEN, retrySeconds: 600 });
+  s.send();
+  const runner = s.start();
+  await s.until(() => waiting(s));
+  await repeated(s, 'waiting', /session limit/);
+  runner.kill('SIGTERM');
+  assert.equal((await runner.ended).code, 0);
+});
+
+test('after a wait for Claude the state is working again, also while the next call runs long', async (t) => {
+  const s = setup(t, [{ out: down }, { hang: true }], OFTEN);
+  s.send();
+  const runner = s.start();
+  await s.until(() => s.calls().length === 2);
+  await repeated(s, 'working', /^Add new\.txt$/);
+  runner.kill('SIGTERM');
+  assert.equal((await runner.ended).code, 0);
+});
+
+test('after a wait for git the state is working again, for the next fetch and for Claude', async (t) => {
+  const s = setup(t, [{ hang: true }], { ...OFTEN, networkMinutes: 0.02 });
+  const git = hangingGit(t, s.dir, 'fetch');
+  s.send();
+  const runner = s.start([], git.path);
+  let beat;
+  await s.until(() => (beat = shown(s))?.state === 'waiting');
+  assert.match(beat.note, /^git fetch gave no answer/);
+  await s.until(() => shown(s).state === 'working');
+  git.answer();
+  await s.until(() => s.calls().length === 1);
+  await repeated(s, 'working', /^Add new\.txt$/);
+  runner.kill('SIGTERM');
+  assert.equal((await runner.ended).code, 0);
+});
+
+test('a sign of life that finds the disk full does not stop the task', async (t) => {
+  const s = diskSetup(t, [{ wait: 4000, ...finished }], {}, OFTEN);
+  s.send();
+  const runner = s.start(fakeDisk);
+  await s.until(() => s.calls().length === 1);
+  setFree(s, { writesFail: true });
+  await s.until(() => /ENOSPC/.test(runner.log()));
+  setFree(s, {});
+  const { code, stderr } = await runner.ended;
+  assert.equal(code, 0, stderr);
+  assert.equal(s.relay().done, 1);
+});
+
+test('after the task the state is idle and stays it, with a new time', async (t) => {
+  const s = setup(t, [{ wait: 1500, ...finished }], OFTEN);
+  s.send();
+  const runner = s.start([], undefined, 'run.json', []);
+  await s.until(() => s.relay().beat?.state === 'idle');
+  assert.equal(s.relay().done, 1);
+  await repeated(s, 'idle', /^$/);
+  runner.kill('SIGTERM');
+  assert.equal((await runner.ended).code, 0);
 });
 
 test('loop-run rejects oversized diffs before handing over to outbox', (t) => {
