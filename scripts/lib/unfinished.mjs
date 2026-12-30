@@ -187,10 +187,15 @@ function keepAndDescribe(config, tree, check) {
   return { text: `The change contains something that looks like a secret, so its files and the text of the agent are not shown. ${rest}`, secret: SECRET };
 }
 
+// What the lines "Continue-from:" of a task name, each once.
+export function continuedBranches(msg) {
+  const lines = msg.type === 'task' ? [...msg.body.matchAll(/^Continue-from:(.*)$/gim)] : [];
+  return [...new Set(lines.map((match) => match[1].trim()))];
+}
+
 // Reads the line "Continue-from: task/<id>" of a task. Returns a note for the agent, a problem, or neither.
 export function continueFrom(config, msg) {
-  const lines = msg.type === 'task' ? [...msg.body.matchAll(/^Continue-from:(.*)$/gim)] : [];
-  const [branch, another] = new Set(lines.map((match) => match[1].trim()));
+  const [branch, another] = continuedBranches(msg);
   if (branch === undefined) return {};
   if (another !== undefined) return { problem: 'The task names more than one branch in its Continue-from lines. It can go on from one only.' };
   if (!branch.startsWith('task/') || !ID.test(branch.slice('task/'.length))) {

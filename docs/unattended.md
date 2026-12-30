@@ -148,7 +148,22 @@ The task is parked without a call to Claude when the name isn't `task/` and the 
 
 ### Remove old branches
 
-`loop-run` never deletes a branch, so every task leaves one in `repo` until you remove it. List them with the date of the last commit, and delete those you no longer need, as the OS user of `loop-run`:
+Every task leaves a branch `task/<id>` in `repo`. Set `keepBranchesDays` in the settings of `loop-run`, for example `"keepBranchesDays": 30`, and it deletes the old ones. Without it nothing is deleted. A value that isn't a whole number above 0 stops the start.
+
+It looks once a day, between two tasks, not while `STOP` is set or the disk is too full. A branch goes when its last commit is older than that many days, unless:
+
+- A pull request may still be open. A change that was handed over stays until a result in the mailbox says that it is merged or closed. So without `loop-publish`, or when the merge [needs a check](#keep-the-commits), such a branch stays. A branch that is at the origin without such a result stays too. So does one that was handed over more than once, for example after a review refused it, even with such a result, because the result can be about an older version. It goes once its branch on GitHub is deleted.
+- A task or question of its thread waits, such as a fix after a review.
+- A task that waits names it with `Continue-from:`.
+- Its task is parked and no task that continued from it is done. Then it stays three times as long, counted from the last commit or from when it was parked, whichever is later.
+- It is checked out outside the folder of its task in `work`, or the worktree in that folder is locked, whatever is checked out there.
+- Its thread has no task or question for this runner in the mailbox, for example after you cleaned up the mailbox, or because it belongs to another runner that uses the same `repo`. A task in another mailbox is not seen, also not its `Continue-from:`.
+
+When in doubt it keeps the branch. While the mailbox holds a message that can't be read, or the branches can't be fetched, it deletes nothing and the log says why. It only deletes local branches named `task/` and an id, never one at the origin. A folder that was left in `work` for such a branch goes with it, with what was not committed there.
+
+The log names each deleted branch and its commit. Until git cleans up, `git -C /srv/app/repo branch <name> <commit>` brings it back. After deleting, `loop-run` runs `git gc --auto`, so git's own settings decide when the commit is gone for good.
+
+To do it by hand, list the branches with the date of the last commit and delete those you no longer need, as the OS user of `loop-run`:
 
 ```sh
 git -C /srv/app/repo for-each-ref --sort=committerdate --format='%(committerdate:short) %(refname:short) %(subject)' refs/heads/task/
