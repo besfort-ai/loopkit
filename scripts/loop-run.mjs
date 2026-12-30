@@ -23,7 +23,8 @@ import { changedLineCount } from './lib/outbox.mjs';
 import { DIFF, Unavailable, baseRef, cleanEnv, fence, findForbidden, fitReport, git, loadConfig, mail, mustGit, mustNetworkGit, networkGit, oneLine, run, sleep, stopOnSignal } from './lib/proc.mjs';
 import { MAX_PUBLIC_TEXT, textProblem } from './lib/public-text.mjs';
 import { byUrgency, givenBuild, wantedBuild, writeCard } from './lib/team.mjs';
-import { SECRET, cleanSandboxStubs, commitSafe, continueFrom, keepWork, stagedHasSecret } from './lib/unfinished.mjs';
+import { MAX_TAKEOVERS, checkMinutes, isLong, loadWork, saveWork } from './lib/takeover.mjs';
+import { SECRET, cleanSandboxStubs, commitSafe, continueFrom, keepWork, openConflicts, stagedHasSecret } from './lib/unfinished.mjs';
 import { readVisibility } from './lib/visibility.mjs';
 
 const DEFAULTS = {
@@ -47,6 +48,8 @@ const DEFAULTS = {
   pollSeconds: 60,
   retrySeconds: 300,
   maxRetrySeconds: 3600,
+  // A usage limit that lasts longer gives the task to another agent, when several share the tasks.
+  takeoverMinutes: 10,
   stopSeconds: 10,
   minFreeGb: 2,
 };
@@ -97,7 +100,7 @@ async function prepareWorktree(config, thread, warn) {
   // On its own, because a task needs the base but can do without the others.
   const problem = await fetchBranches(config);
   if (problem) warn(problem);
-  if (existsSync(path)) return { path, branch, note: 'An earlier attempt was cut off or refused. Its changes are still here, check them first.' };
+  if (existsSync(path)) return { path, branch, note: `An earlier attempt was cut off or refused. Its changes are still here, check them first. ${openConflicts({ path })}`.trim() };
   mkdirSync(config.work, { recursive: true });
   mustGit(config.repo, ['worktree', 'prune']);
   if (!git(config.repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).ok) {
@@ -302,7 +305,7 @@ async function waitForMoney(config, { reason, until }) {
 
 async function handle(config, day, msg) {
   const statePath = join(config.work, `${msg.id}.state.json`);
-  const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : { costUsd: 0, lastFailure: '' };
+  let state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : { costUsd: 0, lastFailure: '' };
   // Costs that are not in the file for the day yet.
   let unbooked = 0;
   const book = () => {
@@ -350,7 +353,7 @@ async function handle(config, day, msg) {
       }
     }
     report(config, msg, readOnly ? 'answer' : 'result', subject, body, outcome, always);
-    mail(config, ['finish', msg.id, '--state', final, '--cost', state.costUsd.toFixed(4), '--note', oneLine(subject)]);
+    mail(config, ['finish', msg.id, '--state', final, '--cost', state.costUsd.toFixed(4), '--note', oneLine(subject), ...(state.untouched ? ['--untouched'] : [])]);
     rmSync(statePath, { force: true });
     return final;
   };
@@ -397,6 +400,44 @@ async function handle(config, day, msg) {
     if (!trySave()) await waitForSpace(true);
   };
 
+  // Saves the work and gives the task back, so that it is free for another agent. Returns whether that worked. A
+  // restart before it is given back goes on here, and that is no attempt.
+  const release = (attempt) => {
+    state.paused = true;
+    if (!trySave()) return false;
+    try {
+      const { costUsd, lastFailure, lastText } = state;
+      const problem = saveWork(config, tree, msg, { attempt, costUsd, lastFailure, lastText });
+      if (problem) throw new Error(problem);
+      mail(config, ['release', msg.id]);
+    } catch (err) {
+      console.error(`${new Date().toISOString()} ${msg.id} waits here for the end of the usage limit, because it can't be given to another agent: ${err.message}`);
+      return false;
+    }
+    dropWorktree(config, tree);
+    rmSync(checkLog(config, msg.thread), { force: true });
+    rmSync(statePath, { force: true });
+    return true;
+  };
+
+  if (msg.releases) {
+    // Before the claim, so that a restart in the middle begins again with what was saved.
+    try {
+      const own = treeOf(config, msg.thread);
+      const saved = await loadWork(config, msg, own, () => dropWorktree(config, own));
+      // Without the work of the other agent, the branch of the task is with that one only.
+      const untouched = Boolean(saved.problem) && msg.savedIn !== config.outbox;
+      // The attempts of all agents count together, and going on in the middle of one is no new one.
+      state = { costUsd: 0, lastFailure: '', ...saved.state, broken: saved.problem, untouched, takeovers: msg.takeovers, free: msg.attempts + 1 - (saved.attempt ?? 1) };
+      save();
+    } catch (err) {
+      const reason = `the saved work of another agent can't be taken over: ${oneLine(err.message)}`;
+      console.error(`${new Date().toISOString()} ${msg.id} ${reason}`);
+      await waitFor(reason);
+      return 'not started';
+    }
+  }
+
   for (;;) {
     await waitForSpace(false);
     const claim = mail(config, ['claim', msg.id, ...(claimed ? ['--resume'] : [])]);
@@ -407,6 +448,7 @@ async function handle(config, day, msg) {
       state.paused = false;
       save();
     }
+    if (state.broken) return park(`Parked: the saved work can't be used: ${msg.subject}`, { fact: state.broken });
     const attempt = claim.attempts - (state.free ?? 0);
     if (attempt > config.maxAttempts) {
       const why = state.lastFailure || 'The run was cut off each time.';
@@ -487,6 +529,15 @@ async function handle(config, day, msg) {
       // Says so at once when this call has reached the limit for the day.
       checkDay(config, day);
       if (result.kind !== 'unavailable') break;
+      if (msg.shared && isLong(config, result.until)) {
+        if (state.takeovers >= MAX_TAKEOVERS) {
+          return park(`Parked after ${MAX_TAKEOVERS} takeovers: ${msg.subject}`, {
+            fact: `Other agents took this task over ${MAX_TAKEOVERS} times at a usage limit. ${config.agent}, which has it now, is at its limit too, until ${result.until}.`,
+            why: state.lastFailure && `The last attempt that ended was refused:\n${state.lastFailure}`,
+          });
+        }
+        if (release(attempt)) return 'released';
+      }
       await waitFor(result.reason);
       beat(config, 'working', msg.subject);
     }
@@ -555,7 +606,10 @@ function nextMessage(config, full) {
   const begun = work.find((m) => m.state === 'claimed');
   if (begun || !config.shares) return { msg: begun ?? work[0] };
   const given = givenBuild(config);
-  const msg = work.find((m) => !m.shared || m.id === given);
+  // What was given before the task was given back doesn't count any more.
+  const isGiven = (m) => m.id === given?.id && (m.releases ?? 0) === (given.releases ?? 0);
+  const found = work.find((m) => !m.shared || isGiven(m));
+  const msg = found && isGiven(found) ? { ...found, savedIn: given.savedIn, takeovers: given.takeovers } : found;
   return msg || !work.length ? { msg } : { wants: wantedBuild(config, work[0].to, (want) => showProgram({ want: want ?? null })) };
 }
 
@@ -600,6 +654,7 @@ async function main() {
   if (!values.config) throw new Error('usage: loop-run --config loop.run.json [--once]');
   const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['mail', 'repo', 'work', 'outbox', 'visibilityFile'] });
   if (!(typeof config.minFreeGb === 'number' && config.minFreeGb >= 0)) throw new Error('minFreeGb must be a number of 0 or more');
+  checkMinutes(config);
   const days = config.keepBranchesDays;
   if (days !== undefined && !(Number.isInteger(days) && days > 0)) throw new Error('keepBranchesDays must be a whole number above 0, for example 30');
   stopOnSignal(config);

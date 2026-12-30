@@ -7,7 +7,7 @@ import { ID, hasSecret } from './files.mjs';
 import { DIFF, baseRef, findForbidden, git, mustGit, mustNetworkGit, oneLine } from './proc.mjs';
 
 const MAX_NOTE = 64 * 1024;
-const MAX_BUNDLE = 50 * 1024 * 1024;
+export const MAX_BUNDLE =50 * 1024 * 1024;
 
 export const OUTBOX_DEFAULTS = {
   base: 'main',

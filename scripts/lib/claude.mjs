@@ -6,7 +6,8 @@ import { cleanEnv, run, tail } from './proc.mjs';
 //   answer       the model answered in the shape of the schema
 //   failed       it ran, but without a usable answer
 //   over-budget  the money limit ended it. "text" is the last text of the model, if there is one
-//   unavailable  usage limit, outage or sign-in: says nothing about the task, so try again later
+//   unavailable  usage limit, outage or sign-in: says nothing about the task, so try again later. "until" is when a
+//                usage limit ends
 // "spent" gets the reported cost of each run, also of one that a stop cuts off.
 export async function askClaude(config, { cwd, prompt, budget, schema, minutes, model, effort, args: extra, spent = () => {} }) {
   const chosenEffort = effort ?? config.effort;
@@ -45,12 +46,12 @@ export async function askClaude(config, { cwd, prompt, budget, schema, minutes, 
   const data = parse(res.stdout);
   const refused = Boolean(data?.is_error && data.terminal_reason === 'api_error');
   // Without a result nothing is known about the limit, so what was known before stays.
-  if (data) noteLimits(events.filter((event) => event.type === 'rate_limit_event').map((event) => event.rate_limit_info), refused);
+  const until = data && noteLimits(events.filter((event) => event.type === 'rate_limit_event').map((event) => event.rate_limit_info), refused);
   const costUsd = costOf(data);
   spent(costUsd);
   if (res.timedOut) return { kind: 'failed', costUsd, reason: `no result after ${minutes} minutes` };
   if (!data) return { kind: 'failed', costUsd, reason: tail(res.stderr || (events.length ? '' : res.stdout) || `exit ${res.code}`) };
-  if (refused) return { kind: 'unavailable', costUsd, reason: tail(String(data.result)) };
+  if (refused) return { kind: 'unavailable', costUsd, reason: tail(String(data.result)), until };
   if (data.subtype === 'error_max_budget_usd') return { kind: 'over-budget', costUsd, reason: 'the money limit for this task is used up', text: typeof data.result === 'string' ? data.result.trim() : '' };
   const answer = data.structured_output;
   if (data.is_error || !answer) return { kind: 'failed', costUsd, reason: tail(String(data.result ?? data.subtype)) };

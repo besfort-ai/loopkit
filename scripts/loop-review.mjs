@@ -274,8 +274,15 @@ async function pass(config, day, seen, show) {
           continue;
         }
         if (visibility.problem) console.error(`${new Date().toISOString()} ${note.id} ${visibility.problem}`);
+        // Another agent may have taken it over since this round began.
+        const isTakenOver = () => turn && ownTurns(config)?.reviews[note.id]?.digest !== digest;
+        if (isTakenOver()) continue;
         const verdict = await review(config, day, note, bundle, visibility.private, turn);
         if (!verdict) continue;
+        if (isTakenOver()) {
+          console.log(`${new Date().toISOString()} ${note.id} the review came too late and is dropped, because another agent has it now`);
+          continue;
+        }
         writeAtomic(path, JSON.stringify({ digest, thread: note.thread, at: new Date().toISOString(), private: visibility.private, ...verdict }, null, 2) + '\n');
         console.log(`${new Date().toISOString()} ${note.id} ${verdict.approve ? 'approved' : 'refused'} USD ${(verdict.costUsd ?? 0).toFixed(4)}`);
       } finally {
@@ -318,6 +325,8 @@ async function main() {
   for (;;) {
     day.blocked = null;
     const failures = await pass(config, day, seen, show);
+    // At once, because a review that met a usage limit can go to another agent.
+    show();
     // Says so when the reviews of this round have reached the limit for the day.
     checkDay(config, day);
     if (day.blocked) console.error(`${new Date().toISOString()} waiting: ${day.blocked.reason}`);
