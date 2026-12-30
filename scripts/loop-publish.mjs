@@ -423,7 +423,7 @@ async function follow(config, gh, pr) {
   // The lead hears it once, and the merge follows as soon as the setting allows it.
   const blocked = (setting) => {
     if (pr.told !== setting) {
-      tell(config, config.reportTo, 'result', pr.id, `Blocked: ${pr.title}`, `${now.html_url} has to be merged with a merge commit, because its commits are kept. That isn't possible: ${setting}. It is not squashed instead.`, 'blocked');
+      tell(config, config.reportTo, 'result', pr.id, `Blocked: ${pr.title}`, `${now.html_url} has to be merged with a merge commit, because its commits are kept. That isn't possible: ${setting}. It is not squashed instead.`, 'needs-person');
       save(config, { ...pr, told: setting });
     }
     return `pull request ${pr.number}: ${setting}`;

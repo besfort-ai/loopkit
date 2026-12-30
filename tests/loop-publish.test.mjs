@@ -2438,20 +2438,25 @@ test('keep commits: a repository or rule that does not allow it blocks the task,
     await s.publish();
     await s.publish();
     const news = results(s).slice(before);
-    assert.deepEqual(news.map((m) => m.outcome), ['blocked'], String(words));
+    assert.deepEqual(news.map((m) => [m.subject, m.outcome]), [['Blocked: Change the app', 'needs-person']], String(words));
     assert.match(news[0].body, words);
   }
   // The older branch protection shows its rule only in the answer to the merge.
   Object.assign(s.hub, { repo: ALLOWED, rules: [tests], refuse: 'Merge commits are not allowed on this branch.' });
+  const before = results(s).length;
   await s.publish();
-  assert.equal(results(s).at(-1).outcome, 'blocked');
-  assert.match(results(s).at(-1).body, /"Require linear history"/);
+  await s.publish();
+  const news = results(s).slice(before);
+  assert.deepEqual(news.map((m) => [m.subject, m.outcome]), [['Blocked: Change the app', 'needs-person']]);
+  assert.match(news[0].body, /"Require linear history"/);
   assert.deepEqual(s.hub.merges, []);
   assert.deepEqual(s.fixes(), []);
   delete s.hub.refuse;
   s.hub.rules = [tests, { type: 'pull_request', parameters: { allowed_merge_methods: ['merge', 'squash'] } }];
   await s.publish();
   assert.deepEqual(s.hub.merges.map((m) => m.merge_method), ['merge']);
+  await s.publish();
+  assert.equal(results(s).at(-1).outcome, 'merged');
 });
 
 test('keep commits: a branch behind main takes main in, and a conflict solved by hand is shown on its own', async (t) => {
