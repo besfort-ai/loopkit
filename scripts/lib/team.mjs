@@ -29,12 +29,21 @@ function readJson(path) {
 
 // Checks the lists in the settings of the publisher. "path" is the file with these settings.
 export function readTeam(config, path) {
+  if (!config.reviewers && Array.isArray(config.builders) && !config.builders.some((one) => one && typeof one === 'object')) {
+    const ok = config.builders.length > 0 && config.builders.every((one) => typeof one === 'string' && NAME.test(one));
+    if (!ok) throw new Error('builders has to be a non-empty list of agent names like ["agent1", "agent2"]');
+    if (new Set(config.builders).size !== config.builders.length) throw new Error('builders names an agent twice');
+    config.builder ??= config.builders[0];
+    if (!config.verdicts) throw new Error(`${path} lacks verdicts`);
+    return;
+  }
   if (!config.builders && !config.reviewers) {
     if (!config.verdicts) throw new Error(`${path} lacks verdicts`);
     return;
   }
   // A fixed reviewer has no name here, so nobody could tell whether it wrote a change.
   if (!config.reviewers || !config.visibilityFile) throw new Error(`${path} names several agents, and that needs reviewers and visibilityFile too`);
+  if (!config.builder) throw new Error(`${path} lacks builder`);
   checkMinutes(config);
   config.builders ??= [{ agent: config.builder, outbox: config.outbox }];
   for (const [list, key] of [['builders', 'outbox'], ['reviewers', 'verdicts']]) {

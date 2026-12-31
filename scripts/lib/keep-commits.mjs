@@ -9,10 +9,11 @@ const LINE = 'Merge: commit';
 // Each commit takes a few runs of git, so a bundle with very many could hold everything up.
 const MAX_COMMITS = 200;
 
-// Whether a task for this builder asks for it, on a line of its own. "history" is the thread from the mailbox. Only
-// tasks of whoever gave the first one count: a task to fix something can quote what others wrote.
+// Whether a task for any of these builders asks for it, on a line of its own. "history" is the thread from the
+// mailbox. Only tasks of whoever gave the first one count: a task to fix something can quote what others wrote.
 export function asksToKeepCommits(history, builder) {
-  const tasks = history.filter((msg) => msg.type === 'task' && msg.to === builder && msg.trust === 'instruction');
+  const builders = Array.isArray(builder) ? builder : [builder];
+  const tasks = history.filter((msg) => msg.type === 'task' && builders.includes(msg.to) && msg.trust === 'instruction');
   return tasks.some((msg) => msg.from === tasks[0].from && msg.body.split('\n').some((line) => line.trimEnd() === LINE));
 }
 
