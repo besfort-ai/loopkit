@@ -75,6 +75,8 @@ Merge: commit
 
 Then its commits go out unchanged, the review covers each of them, and the pull request is merged with a merge commit. A quoted line (`> Merge: commit`) doesn't count. The repository has to allow merge commits. See [Keep the commits](docs/unattended.md#keep-the-commits).
 
+When the repository asks for a sign-off on every commit, set `"signoff": true` in the settings of `loop-run`. It then adds `Signed-off-by` with its git name and email to every commit it makes, also to its merges of the base branch. It is off by default. See [Sign-off](docs/unattended.md#sign-off).
+
 These scripts need Node.js 26 and git 2.38, or newer. Read [docs/unattended.md](docs/unattended.md) first. It also says what this does not protect you from.
 
 ## Backlog format

@@ -3,7 +3,7 @@
 import { accessSync, constants, existsSync, lstatSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { ID, hasSecret } from './files.mjs';
-import { DIFF, baseRef, git, mustGit, oneLine } from './proc.mjs';
+import { DIFF, baseRef, git, mustGit, oneLine, signoffArgs } from './proc.mjs';
 
 const MAX_NEW_FILE = 1024 * 1024;
 const MAX_NEW_FILES = 20 * 1024 * 1024;
@@ -50,7 +50,7 @@ function commitStaged(config, tree, title) {
     git(tree.path, ['reset', '--quiet']);
     return false;
   }
-  mustGit(tree.path, ['commit', '--quiet', '--no-verify', '-m', title]);
+  mustGit(tree.path, ['commit', '--quiet', '--no-verify', ...signoffArgs(config), '-m', title]);
   return true;
 }
 

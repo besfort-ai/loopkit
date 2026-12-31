@@ -30,6 +30,10 @@ export function loadConfig(path, { defaults, required, paths }) {
   return config;
 }
 
+// For every git command that makes a commit which can end up on a branch. With "signoff" it adds the line
+// "Signed-off-by" with the name and email of the committer, once.
+export const signoffArgs = ({ signoff }) => (signoff ? ['--signoff'] : []);
+
 // Wraps text for a prompt. The random code keeps text from closing its own tag and posing as another part.
 export function fence() {
   const code = randomBytes(8).toString('hex');

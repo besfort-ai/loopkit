@@ -92,10 +92,23 @@ A verdict from an older version doesn't name the kind and counts as made for a p
 - [Several agents](#several-agents) can share the tasks.
 - A fetch or push that never answers is ended, see [below](#commands-that-use-the-network).
 - `forbidden` holds patterns that must not become public, such as ticket numbers. Keep this file out of the public repository.
+- [`signoff`](#sign-off) signs off the commits `loop-run` makes, for a repository that asks for it.
 - Optional model routing: set `effort` (`low`, `medium`, `high`), `escalateModel` (for example `"opus"`), `escalateEffort`, and `escalatePattern` (a regex that ignores case). A new task starts on `model` (default `"sonnet"`) with `effort`. When `escalateModel` is set, it is used with `escalateEffort`:
   - from the second attempt on, for example after a failed check.
   - from the first attempt on for a task that follows another task in the same thread, such as a fix after a review or an update to `main`.
   - from the first attempt on when `escalatePattern` matches the subject or body of the current message or of any earlier task in the thread. Only messages that may give instructions count. Results, and anything from an agent that may not hand out tasks, never choose the model.
+
+### Sign-off
+
+Some repositories ask for a `Signed-off-by` line on every commit. Set `"signoff": true` in the settings of `loop-run`, and it adds the line to every commit it makes on the branch of a task:
+
+- the commit after the checks, also the one that finishes an open merge.
+- the merge of the base branch into the branch of the task.
+- the commit that keeps [unfinished work](#unfinished-work).
+
+The line names the git name and email `loop-run` commits with, those of `git config user.name` and `user.email` as its OS user sees them in `repo`. `committer.name` and `committer.email` win over them if they are set there. Variables such as `GIT_COMMITTER_NAME` in the environment of `loop-run` don't count, because it doesn't pass them on to git. The default is `false`, and any value that isn't `true` or `false` stops the start.
+
+Commits that are there already are never changed, neither those of others nor those made before you set it. The setting covers `loop-run` only, not the commits that `loop-publish` or GitHub make when a change is published and merged. So it is enough for the commits of a task that [keeps them](#keep-the-commits), but not for the merge commit GitHub adds.
 
 ## A full disk
 
