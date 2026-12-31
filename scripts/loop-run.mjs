@@ -20,7 +20,7 @@ import { ID, hasSecret, writeAtomic } from './lib/files.mjs';
 import { asksToKeepCommits } from './lib/keep-commits.mjs';
 import { branchCleaner } from './lib/old-branches.mjs';
 import { changedLineCount } from './lib/outbox.mjs';
-import { DIFF, Unavailable, baseRef, cleanEnv, fence, findForbidden, fitReport, git, loadConfig, mail, mustGit, mustNetworkGit, networkGit, oneLine, run, sleep, stopOnSignal } from './lib/proc.mjs';
+import { DIFF, Unavailable, baseRef, cleanEnv, fence, findForbidden, fitReport, git, loadConfig, mail, mustGit, mustNetworkGit, networkGit, oneLine, run, signoffArgs, sleep, stopOnSignal } from './lib/proc.mjs';
 import { MAX_PUBLIC_TEXT, textProblem } from './lib/public-text.mjs';
 import { byUrgency, givenBuild, wantedBuild, writeCard } from './lib/team.mjs';
 import { MAX_TAKEOVERS, checkMinutes, isLong, loadWork, saveWork } from './lib/takeover.mjs';
@@ -52,6 +52,7 @@ const DEFAULTS = {
   takeoverMinutes: 10,
   stopSeconds: 10,
   minFreeGb: 2,
+  signoff: false,
 };
 const REQUIRED = ['agent', 'mail', 'repo', 'work', 'outbox', 'reportTo'];
 // The note in the outbox holds 64 KB at most.
@@ -109,7 +110,7 @@ async function prepareWorktree(config, thread, warn) {
   }
   mustGit(config.repo, ['worktree', 'add', '--quiet', path, branch]);
   // With a text of its own, because the one of git names the task, and this commit can become public.
-  const merge = git(path, ['merge', '--quiet', '-m', `Merge ${config.base} into this branch`, baseRef(config)]);
+  const merge = git(path, ['merge', '--quiet', ...signoffArgs(config), '-m', `Merge ${config.base} into this branch`, baseRef(config)]);
   const conflict = merge.ok ? '' : ` Merging ${config.base} left conflicts, solve them first.`;
   return { path, branch, note: `This branch already holds earlier work on this task.${conflict}` };
 }
@@ -139,10 +140,10 @@ function chooseModel(config, msg, history, attempt) {
 // A merge that isn't committed yet. It counts as work also when it changes no file.
 const isMerging = (cwd) => git(cwd, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD']).ok;
 
-function commitAll(tree, title) {
+function commitAll(config, tree, title) {
   mustGit(tree.path, ['add', '--all']);
   if (git(tree.path, ['diff', '--cached', '--quiet']).ok && !isMerging(tree.path)) return;
-  mustGit(tree.path, ['commit', '--quiet', '--no-verify', '-m', title]);
+  mustGit(tree.path, ['commit', '--quiet', '--no-verify', ...signoffArgs(config), '-m', title]);
 }
 
 const FOR_PUBLIC = `- The repository is public. Everything you write may be read by the public: code, comments, errors, page text, docs, title and publicText. Say what the software does and why. Leave out milestone or phase names, task, ticket and decision numbers, plans, and who asked for it.`;
@@ -570,7 +571,7 @@ async function handle(config, day, msg) {
           git(tree.path, ['reset', '--quiet']);
           return end('parked', 'Parked: the change contains something that looks like a secret', result.title);
         }
-        commitAll(tree, result.title);
+        commitAll(config, tree, result.title);
         const refused = handOver(config, msg, tree, result, keepCommits, config.checks);
         if (refused) return end('parked', `Parked: ${refused}`, result.title);
         const outcome = refused !== null ? 'built' : result.forPerson ? 'needs-person' : 'unchanged';
@@ -655,6 +656,7 @@ async function main() {
   const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['mail', 'repo', 'work', 'outbox', 'visibilityFile'] });
   if (!(typeof config.minFreeGb === 'number' && config.minFreeGb >= 0)) throw new Error('minFreeGb must be a number of 0 or more');
   checkMinutes(config);
+  if (typeof config.signoff !== 'boolean') throw new Error('signoff must be true or false');
   const days = config.keepBranchesDays;
   if (days !== undefined && !(Number.isInteger(days) && days > 0)) throw new Error('keepBranchesDays must be a whole number above 0, for example 30');
   stopOnSignal(config);

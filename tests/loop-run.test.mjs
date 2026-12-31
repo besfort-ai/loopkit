@@ -2067,3 +2067,78 @@ test('loop-run records passing checks in the outbox note', (t) => {
   const note = noteOf(s, task);
   assert.match(note.checkSummary, /Passed checks \(1\): true/);
 });
+
+const SIGNED = 'Signed-off-by: Build Agent <build@example.com>';
+
+// Every commit that the branch of the task has and main doesn't, as its subject and its sign-off lines.
+function ownCommits(s, task) {
+  const log = s.git(join(s.dir, 'repo'), 'log', '--topo-order', '--reverse', '--format=%s%n%b%x00', `origin/main..task/${task}`);
+  return log.split('\0').map((text) => text.trim().split('\n')).filter(([subject]) => subject)
+    .map(([subject, ...body]) => [subject, ...body.filter((line) => /^Signed-off-by:/i.test(line))]);
+}
+
+// A commit on main of the origin, made by somebody else.
+function newerMain(s, file, text) {
+  const origin = join(s.dir, 'origin');
+  writeFileSync(join(origin, file), text);
+  s.git(origin, 'add', '-A');
+  s.git(origin, 'commit', '-qm', `Change ${file}`);
+}
+
+function signSetup(t, plan, extra) {
+  const s = setup(t, plan, extra);
+  s.git(join(s.dir, 'repo'), 'config', 'user.name', 'Build Agent');
+  s.git(join(s.dir, 'repo'), 'config', 'user.email', 'build@example.com');
+  return s;
+}
+
+// A first round, a fix with a clean merge of main, and one with a merge that the builder solves.
+function threeRounds(t, extra) {
+  const step = (text, title) => ({ write: { 'new.txt': text }, out: done(title) });
+  const s = signSetup(t, [step('one\n', 'Add the file'), step('two\n', 'Fix it'), step('three\n', 'Solve it')], extra);
+  const task = sendKeep(s);
+  const round = () => {
+    const res = s.run();
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(s.relay().failed ?? 0, 0);
+  };
+  round();
+  newerMain(s, 'other.txt', 'other\n');
+  s.send('task', 'github', ['--re', task]);
+  round();
+  newerMain(s, 'new.txt', 'theirs\n');
+  s.send('task', 'github', ['--re', task]);
+  round();
+  assert.match(s.calls()[2].prompt, /left conflicts/);
+  return ownCommits(s, task);
+}
+
+const THREE_ROUNDS = ['Add the file', 'Merge main into this branch', 'Fix it', 'Solve it'];
+
+test('with signoff every commit of the builder is signed off once, also the merges of main', (t) => {
+  assert.deepEqual(threeRounds(t, { signoff: true }), THREE_ROUNDS.map((subject) => [subject, SIGNED]));
+});
+
+test('without signoff no commit of the builder is signed off', (t) => {
+  assert.deepEqual(threeRounds(t), THREE_ROUNDS.map((subject) => [subject]));
+});
+
+test('with signoff the commit of unfinished work is signed off too, and a commit of others stays as it is', (t) => {
+  const s = signSetup(t, [{ write: { 'new.txt': 'hi\n' }, out: { structured_output: { state: 'parked', title: 'Which one?', publicText: 'Say which.', workNotes: '' } } }], { signoff: true });
+  const { id: task } = s.send();
+  const repo = join(s.dir, 'repo');
+  s.git(repo, 'fetch', '-q', 'origin');
+  const other = s.git(repo, 'commit-tree', '-p', 'origin/main', '-m', 'By somebody else', 'origin/main^{tree}');
+  s.git(repo, 'branch', `task/${task}`, other);
+  const res = s.run();
+  assert.equal(res.status, 0, res.stderr);
+  assert.deepEqual(ownCommits(s, task), [['By somebody else'], ['Unfinished work', SIGNED]]);
+  assert.equal(s.git(repo, 'rev-parse', `task/${task}~1`), other);
+});
+
+test('a signoff that is not true or false stops the start', (t) => {
+  const s = setup(t, [], { signoff: 'false' });
+  const res = s.run();
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /signoff must be true or false/);
+});
