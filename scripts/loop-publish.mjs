@@ -25,11 +25,13 @@ import { readTeam, teamPath, teamRound } from './lib/team.mjs';
 import { askVisibility, readVisibility, writeVisibility } from './lib/visibility.mjs';
 
 const DEFAULTS = { ...OUTBOX_DEFAULTS, visibilityFile: '', requiredChecks: [], askPaths: [], askAlways: false, reviewerTokenFile: '', pollSeconds: 60, networkMinutes: 10, stopSeconds: 10, takeoverMinutes: 10 };
-const REQUIRED = ['agent', 'builder', 'reportTo', 'mail', 'outbox', 'repo', 'state', 'slug', 'tokenFile'];
+const REQUIRED = ['agent', 'reportTo', 'mail', 'outbox', 'repo', 'state', 'slug', 'tokenFile'];
 const MAX_VERDICT = 256 * 1024;
 const MAX_NAMES = 50;
 // So many rounds in a row GitHub may show another commit that the publisher pushed itself, before a person hears of it.
 const OLD_ANSWERS = 5;
+
+const allowedBuilders = (config) => (config.builders ? config.builders.map((one) => (typeof one === 'string' ? one : one.agent)) : [config.builder]);
 
 function send(config, to, type, re, subject, body, outcome) {
   const args = ['send', '--to', to, '--type', type, '--re', re, '--subject', oneLine(subject)];
@@ -50,8 +52,8 @@ function tell(config, to, type, re, subject, body, outcome) {
   }
 }
 
-const askForUpdate = (config, { id, title }) =>
-  tell(config, config.builder, 'task', id, `Fix: ${title}`, `${config.base} moved on since the review. Bring the branch up to date with ${config.base} and check that the change is still right.`);
+const askForUpdate = (config, { id, title, builder }) =>
+  tell(config, builder ?? config.builder, 'task', id, `Fix: ${title}`, `${config.base} moved on since the review. Bring the branch up to date with ${config.base} and check that the change is still right.`);
 
 const prPath = (config, thread) => join(config.state, `${thread}.json`);
 const save = (config, pr) => {
@@ -78,15 +80,24 @@ function personNote(config, { start, sha, person, keepCommits }) {
   return `Only a person may merge this pull request, after a look at ${what}.${keepCommits ? ' Use "Create a merge commit" for it, because its commits have to be kept.' : ''}`;
 }
 
-// Whether the task asks to keep its commits. Only the mailbox says so, never the note of the builder.
-function keepsCommits(config, note) {
+// Finds the mailbox task for this note and whether the thread asks to keep its commits.
+// Only the mailbox says so, never the note of the builder.
+function readTask(config, note) {
   const history = mail(config, ['thread', note.thread]);
+  const builders = allowedBuilders(config);
   // Otherwise a note could choose the task it is merged for, or the first task is gone and only later ones are left.
-  if (history[0].id !== note.thread || !history.some((msg) => msg.id === note.id && msg.to === config.builder)) {
-    throw new Error(`${note.id} is no message for ${config.builder} in a whole thread ${note.thread}`);
+  const task = history[0]?.id === note.thread ? history.find((msg) => msg.id === note.id && builders.includes(msg.to)) : null;
+  if (!task) {
+    const who = builders.length === 1 ? builders[0] : `any of ${builders.join(', ')}`;
+    throw new Error(`${note.id} is no message for ${who} in a whole thread ${note.thread}`);
   }
-  return asksToKeepCommits(history.filter((msg) => msg.from !== config.agent), config.builder);
+  return {
+    builder: task.to,
+    keepCommits: asksToKeepCommits(history.filter((msg) => msg.from !== config.agent), builders),
+  };
 }
+
+const keepsCommits = (config, note) => readTask(config, note).keepCommits;
 
 // For a pull request that was opened with one new commit, and only then a task asked to keep the commits.
 const askedTooLate = (config) => `The pull request was opened before the task asked to keep its commits. It holds one new commit instead of them, so merging it doesn't bring them to ${config.base}, and it is not squashed. To go on, close it, delete its branch on GitHub and give one more task in the same thread. Then the commits go out in a new pull request.`;
@@ -136,7 +147,7 @@ async function publish(config, gh, file, from, { again, waiting, round }) {
   const { note, digest, bundle } = collect({ ...config, outbox: from.outbox }, file, join(config.state, 'incoming'));
   try {
     if (round && !round.hasThread(note, from.agent)) return '';
-    const keepCommits = keepsCommits(config, note);
+    const { builder, keepCommits } = readTask(config, note);
     const work = await unpack(config, note, bundle);
     const problem = inspect(config, note, work) || (keepCommits && inspectCommits(config, work));
     if (problem) {
@@ -146,7 +157,7 @@ async function publish(config, gh, file, from, { again, waiting, round }) {
     // Before the verdict counts, so that a yes can't let work notes through.
     const unfit = textProblem(note);
     if (unfit) {
-      tell(config, config.builder, 'task', note.id, `Fix: ${note.title}`, `The change is not published because ${unfit}. Nothing new is public. Hand it over again on the same branch, with a title and a public text for the commit and the pull request. Everything else belongs in the work notes.`);
+      tell(config, builder, 'task', note.id, `Fix: ${note.title}`, `The change is not published because ${unfit}. Nothing new is public. Hand it over again on the same branch, with a title and a public text for the commit and the pull request. Everything else belongs in the work notes.`);
       return 'sent back';
     }
     const nobody = (why) => tell(config, config.reportTo, 'result', note.id, `Nobody may review: ${note.title}`, `The change is not published, because ${why}. It waits until another agent is named there.`, 'needs-person');
@@ -168,12 +179,12 @@ async function publish(config, gh, file, from, { again, waiting, round }) {
       return '';
     }
     if (verdict.approve !== true) {
-      tell(config, config.builder, 'task', note.id, `Fix: ${note.title}`, `The review refused the change. Nothing is public yet. Fix it on the same branch.\n${tail(String(verdict.text))}`);
+      tell(config, builder, 'task', note.id, `Fix: ${note.title}`, `The review refused the change. Nothing is public yet. Fix it on the same branch.\n${tail(String(verdict.text))}`);
       return 'sent back';
     }
     if (verdict.sha !== work) throw new Error('this is not the reviewed commit');
     if (keepCommits && verdict.everyCommit !== true) {
-      tell(config, config.builder, 'task', note.id, `Fix: ${note.title}`, 'The commits of this change are kept, and the review covers only the difference at the end, not every commit. Nothing new is public. Hand it over again on the same branch for a new review, also when there is nothing to change.');
+      tell(config, builder, 'task', note.id, `Fix: ${note.title}`, 'The commits of this change are kept, and the review covers only the difference at the end, not every commit. Nothing new is public. Hand it over again on the same branch for a new review, also when there is nothing to change.');
       return 'sent back';
     }
     const path = prPath(config, note.thread);
@@ -187,7 +198,7 @@ async function publish(config, gh, file, from, { again, waiting, round }) {
     const isOld = isOutdated(config, work, verdict) || hasOldWorkflows(config, verdict);
     const sha = isOld ? '' : keepCommits ? kept() : reviewedCommit(config, note, work, verdict);
     if (!sha) {
-      askForUpdate(config, note);
+      askForUpdate(config, { ...note, builder });
       return 'sent back';
     }
     const owner = config.slug.split('/')[0];
@@ -239,7 +250,7 @@ async function publish(config, gh, file, from, { again, waiting, round }) {
       const keep = note.workNotes || note.forPerson || findWorkNotes(String(verdict.text ?? ''));
       await reviewer.rest('POST', `/pulls/${number}/reviews`, { commit_id: sha, event: 'APPROVE', body: String((!keep && verdict.text) || 'Approved by automated review.') });
     }
-    save(config, { number, thread: note.thread, id: note.id, ...text, sha, pushed, unsettled, start: verdict.start, main: verdict.main, keepCommits, person: Boolean(forPerson), asked, baseChanges, reviewFrom, forPerson: note.forPerson, workNotes: note.workNotes, private: verdict.private === true });
+    save(config, { number, thread: note.thread, id: note.id, builder, ...text, sha, pushed, unsettled, start: verdict.start, main: verdict.main, keepCommits, person: Boolean(forPerson), asked, baseChanges, reviewFrom, forPerson: note.forPerson, workNotes: note.workNotes, private: verdict.private === true });
     return `pull request ${number}`;
   } finally {
     rmSync(bundle, { force: true });
@@ -409,7 +420,7 @@ async function follow(config, gh, pr) {
   const waits = `pull request ${pr.number} ${forPerson ? 'waits for a person' : `(${now.mergeable_state})`}`;
   const sentBack = (more) => save(config, { ...pr, sentBack: now.head.sha, ...more });
   const sendToBuilder = (why, more = () => ({})) => {
-    const task = tell(config, config.builder, 'task', pr.id, `Fix: ${pr.title}`, `Pull request ${pr.number} can't be merged yet. Fix it on the same branch.\n${why.join('\n')}`);
+    const task = tell(config, pr.builder ?? config.builder, 'task', pr.id, `Fix: ${pr.title}`, `Pull request ${pr.number} can't be merged yet. Fix it on the same branch.\n${why.join('\n')}`);
     sentBack(more(task));
     return '';
   };
@@ -515,7 +526,7 @@ async function pass(config, gh) {
   await tellVisibility(before);
   const again = [];
   let round = null;
-  let builders = config.builders ?? [{ agent: config.builder, outbox: config.outbox }];
+  let builders = config.builders && typeof config.builders[0] !== 'string' ? config.builders : [{ agent: config.builder, outbox: config.outbox }];
   try {
     if (config.reviewers) {
       round = teamRound(config, (id) => existsSync(join(config.state, 'handled', `${id}.json`)));
@@ -562,6 +573,7 @@ async function main() {
   const { values } = parseArgs({ options: { config: { type: 'string' }, once: { type: 'boolean' } } });
   if (!values.config) throw new Error('usage: loop-publish --config loop.publish.json [--once]');
   const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['mail', 'outbox', 'verdicts', 'repo', 'state', 'tokenFile', 'reviewerTokenFile', 'visibilityFile'] });
+  if (!config.builder && !config.builders) throw new Error(`${resolve(values.config)} lacks builder`);
   readTeam(config, resolve(values.config));
   const names = config.requiredChecks;
   if (!Array.isArray(names) || !names.every((name) => typeof name === 'string' && name.trim())) {

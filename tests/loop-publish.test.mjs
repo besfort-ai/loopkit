@@ -2884,3 +2884,82 @@ test('follow-up round exceeding maxDiffLines + fixGraceLines is still refused', 
   assert.equal(second.approve, false);
   assert.match(second.text, /limit for one review is 15 \(including 5 grace lines for follow-up fixes\)/);
 });
+
+function addMailAgents(s, ...names) {
+  const path = s.at('mail', 'mail.json');
+  const data = JSON.parse(readFileSync(path, 'utf8'));
+  data.agents = [...new Set([...data.agents, ...names])];
+  writeFileSync(path, JSON.stringify(data, null, 2) + '\n');
+  for (const name of names) {
+    mkdirSync(s.at('mail', 'mail', name), { recursive: true });
+    mkdirSync(s.at('mail', 'receipts', name), { recursive: true });
+  }
+}
+
+test('multi-builder publish.json accepts a thread built by another builder in builders and routes fixes to it', async (t) => {
+  const s = await setup(t, { builders: ['relay', 'agent2', 'agent3'] });
+  addMailAgents(s, 'agent2', 'agent3');
+  s.hub.repo = { ...ALLOWED };
+  const other = s.mail(['send', '--as', 'lead', '--to', 'agent2', '--type', 'task', '--subject', 'Pool build'], `Build this.\n${LINE}`).id;
+
+  // First round refused by review: Fix task goes back to agent2, not config.builder (relay).
+  s.handOver({ 'app.txt': 'bad\n' }, { note: other, thread: other, keepCommits: true });
+  s.claude({ approve: false, summary: 'No.', findings: [{ file: 'app.txt', problem: 'Wrong value', blocking: true }] });
+  await s.review();
+  assert.equal((await s.publish()).status, 0);
+  const fixToAgent2 = s.mail(['inbox', '--as', 'agent2']).messages.find((m) => m.thread === other && m.from === 'github');
+  assert.ok(fixToAgent2, 'review refusal goes back to the actual builder (agent2)');
+  assert.equal(s.mail(['inbox', '--as', 'relay']).messages.filter((m) => m.thread === other).length, 0);
+
+  // Follow-up from agent2 is approved and published with keepCommits preserved.
+  const res = await s.good({ 'app.txt': 'two\n' }, { note: fixToAgent2.id, thread: other, keepCommits: true });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.hub.pulls.length, 1);
+
+  // A failed CI check on the PR also routes the Fix task to agent2.
+  s.hub.finish(`task/${other}`, 'failure');
+  assert.equal((await s.publish()).status, 0);
+  const ciFix = s.mail(['inbox', '--as', 'agent2']).messages.filter((m) => m.thread === other && m.from === 'github');
+  assert.equal(ciFix.length, 2, 'CI failure goes back to agent2');
+
+  // Once green, the PR merges using merge commit because the thread asked to keep commits.
+  s.hub.runs = [];
+  const fix2 = ciFix.find((m) => m.id !== fixToAgent2.id).id;
+  assert.equal((await s.good({ 'app.txt': 'three\n' }, { note: fix2, thread: other, keepCommits: true })).status, 0);
+  s.hub.finish(`task/${other}`, 'success');
+  const merged = await s.publish();
+  assert.equal(merged.status, 0, merged.stderr);
+  assert.deepEqual(s.hub.merges.map((m) => m.merge_method), ['merge']);
+});
+
+test('multi-builder publish.json rejects a thread built by an unlisted agent', async (t) => {
+  const s = await setup(t, { builders: ['relay', 'agent2'] });
+  addMailAgents(s, 'agent2', 'agent3');
+  const unlisted = s.mail(['send', '--as', 'lead', '--to', 'agent3', '--type', 'task', '--subject', 'Unlisted'], 'Do it.').id;
+  const res = await s.good({ 'app.txt': 'two\n' }, { note: unlisted, thread: unlisted });
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /is no message for any of relay, agent2 in a whole thread/);
+  assert.equal(s.hub.pulls.length, 0);
+});
+
+test('publish.json with single builder stays backward-compatible and builders works without builder', async (t) => {
+  const s = await setup(t);
+  addMailAgents(s, 'agent2');
+  const other = s.mail(['send', '--as', 'lead', '--to', 'agent2', '--type', 'task', '--subject', 'Other'], 'Do it.').id;
+
+  // Single builder rejects other agent with the original error message.
+  const refused = await s.good({ 'app.txt': 'two\n' }, { note: other, thread: other });
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /is no message for relay in a whole thread/);
+  assert.equal(s.hub.pulls.length, 0);
+
+  // Replacing builder with builders (no builder field) accepts agent2.
+  const cfgPath = s.at('publish.json');
+  const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
+  delete cfg.builder;
+  cfg.builders = ['agent2', 'relay'];
+  writeFileSync(cfgPath, JSON.stringify(cfg));
+  const ok = await s.publish();
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(s.hub.pulls.length, 1);
+});
