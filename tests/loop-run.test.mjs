@@ -37,6 +37,9 @@ if (step.stubborn) process.on('SIGTERM', () => start(true));
 if (step.slow) process.on('SIGTERM', () => setTimeout(() => (writeFileSync(dir + '/tidy', ''), process.exit()), 1500));
 // One in the group of Claude and one in its own, as the shells of Claude Code are.
 if (step.children) [false, true].forEach(start);
+// Says what it has cost when it is ended, as Claude Code does when it has the time.
+if (step.bill !== undefined) process.on('SIGTERM', () => process.stdout.write(JSON.stringify({ total_cost_usd: step.bill }), () => process.exit()));
+if (step.hang) appendFileSync(dir + '/hangs', '.');
 if (step.wait) await new Promise((over) => setTimeout(over, step.wait));
 if (step.hang) setInterval(() => {}, 1000);
 else console.log(JSON.stringify({ is_error: false, subtype: 'success', total_cost_usd: 1, ...step.out }));
@@ -495,7 +498,7 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
     const { id: task } = s.send();
     await stopped(s, signal);
     await s.until(() => !pidsOf(s).some(alive));
-    assert.deepEqual(readdirSync(join(s.dir, 'work')), [task], 'the folder stays, the lock goes');
+    assert.deepEqual(readdirSync(join(s.dir, 'work')).sort(), [task, `${task}.state.json`], 'the folder and what is known of the attempt stay, the lock goes');
     assert.equal(s.calls().length, 1, 'no new attempt starts on the way out');
     s.run();
     assert.match(s.calls()[1].prompt, /cut off/);
@@ -1035,9 +1038,12 @@ test('a runner that was cut off at every attempt still keeps the files', (t) => 
   const s = setup(t, [], { maxAttempts: 1 });
   const { task, tree } = cutOff(s);
   writeFileSync(join(tree, 'half.txt'), 'hi\n');
-  const { body } = park(s, task);
+  const { body, took } = park(s, task);
   assert.match(body, /half\.txt/);
   assert.deepEqual(branchOf(s, task).files, ['half.txt']);
+  const { minutes, ...rest } = took;
+  assert.deepEqual(rest, { attempts: 1, lines: 1 }, 'nobody knows the cost and the model');
+  assert.ok(minutes >= 0, String(minutes));
 });
 
 // A git that was ended in the middle leaves such a lock. Then no commit is possible, or not even a check.
@@ -2143,4 +2149,80 @@ test('a signoff that is not true or false stops the start', (t) => {
   const res = s.run();
   assert.equal(res.status, 1);
   assert.match(res.stderr, /signoff must be true or false/);
+});
+
+test('a result says what the task took, in numbers and the model name', (t) => {
+  const s = setup(t, [{ write: { 'other.txt': 'a\n' }, out: done() }, { write: { 'new.txt': 'b\nc\n' }, out: done() }]);
+  s.send();
+  assert.equal(s.run().status, 0);
+  const [report] = s.reports();
+  const { minutes, ...took } = report.took;
+  assert.deepEqual(took, { attempts: 2, costUsd: 2, model: 'sonnet', lines: 3 });
+  assert.ok(minutes >= 0 && minutes < 5, String(minutes));
+});
+
+test('a parked task says what it took too', (t) => {
+  const s = setup(t, [{ write: { 'other.txt': 'a\n' }, out: done() }], { maxAttempts: 1 });
+  s.send();
+  assert.equal(s.run().status, 0);
+  const [report] = s.reports();
+  assert.equal(report.outcome, 'parked');
+  assert.deepEqual([report.took.attempts, report.took.costUsd, report.took.model, report.took.lines], [1, 1, 'sonnet', 1]);
+});
+
+// Starts the runner and ends it while Claude works on the attempt with this number.
+async function endDuring(s, attempt, signal) {
+  const runner = s.start();
+  await s.until(() => existsSync(join(s.dir, 'hangs')) && readFileSync(join(s.dir, 'hangs'), 'utf8').length === attempt);
+  runner.kill(signal);
+  await runner.ended;
+}
+const known = (s) => s.mail(['stats', '--json']).agents.relay;
+
+test('a stopped attempt counts with its cost, and the next start keeps the time of the first one', async (t) => {
+  const s = setup(t, [{ hang: true, bill: 0.7 }, finished]);
+  const { id: task } = s.send();
+  await endDuring(s, 1, 'SIGTERM');
+  const state = stateOf(s, task);
+  assert.deepEqual([state.attempts, state.model, state.costUsd], [1, 'sonnet', 0.7]);
+  assert.equal(state.startedAt, JSON.parse(readFileSync(receipt(s, task), 'utf8')).since);
+  const startedAt = new Date(Date.parse(state.startedAt) - 30 * 60_000).toISOString();
+  writeFileSync(join(s.dir, 'work', `${task}.state.json`), JSON.stringify({ ...state, startedAt }));
+  assert.equal(s.run().status, 0);
+  assert.equal(budgetOf(s.calls()[1]), '4.30', 'what the stopped attempt spent counts for the limit of the task');
+  const { minutes, ...took } = s.reports()[0].took;
+  assert.deepEqual(took, { attempts: 2, costUsd: 1.7, model: 'sonnet', lines: 1 });
+  assert.ok(minutes >= 30 && minutes < 35, String(minutes));
+  assert.equal(known(s).notKnown, 0);
+});
+
+test('without the cost of a stopped attempt the cost of the task is not known', async (t) => {
+  const s = setup(t, [{ hang: true }, finished]);
+  s.send();
+  await endDuring(s, 1, 'SIGTERM');
+  assert.equal(s.run().status, 0);
+  const { minutes, ...took } = s.reports()[0].took;
+  assert.deepEqual(took, { attempts: 2, model: 'sonnet', lines: 1 });
+  assert.deepEqual([known(s).finished, known(s).notKnown, known(s).costUsd], [1, 1, null]);
+});
+
+test('a task that is killed at every attempt says how many there were and the last model, and no cost', async (t) => {
+  const s = setup(t, [{ hang: true }, { hang: true }], { maxAttempts: 2, escalateModel: 'opus' });
+  s.send();
+  await endDuring(s, 1, 'SIGKILL');
+  await endDuring(s, 2, 'SIGKILL');
+  assert.equal(s.run().status, 0);
+  const [report] = s.reports();
+  assert.match(report.subject, /^Parked after 2 attempts/);
+  const { minutes, ...took } = report.took;
+  assert.deepEqual(took, { attempts: 2, model: 'opus', lines: 0 });
+  assert.deepEqual([known(s).parked, known(s).notKnown, known(s).costUsd], [1, 1, null]);
+});
+
+test('without the cost of an attempt that ran out of time the cost of the task is not known', (t) => {
+  const s = setup(t, [{ hang: true }, finished], { taskMinutes: 0.03 });
+  s.send();
+  assert.equal(s.run().status, 0);
+  const { minutes, ...took } = s.reports()[0].took;
+  assert.deepEqual(took, { attempts: 2, model: 'sonnet', lines: 1 });
 });

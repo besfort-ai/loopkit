@@ -22,6 +22,7 @@ import { OUTBOX_DEFAULTS, changedFiles, cleanName, collect, fetchBase, inspect, 
 import { baseRef, fitReport, git, loadConfig, mail, mustGit, mustNetworkGit, oneLine, sleep, stopOnSignal, tail } from './lib/proc.mjs';
 import { findWorkNotes, textProblem } from './lib/public-text.mjs';
 import { readTeam, teamPath, teamRound } from './lib/team.mjs';
+import { usageArgs } from './lib/usage.mjs';
 import { askVisibility, readVisibility, writeVisibility } from './lib/visibility.mjs';
 
 const DEFAULTS = { ...OUTBOX_DEFAULTS, visibilityFile: '', requiredChecks: [], askPaths: [], askAlways: false, reviewerTokenFile: '', pollSeconds: 60, networkMinutes: 10, stopSeconds: 10, takeoverMinutes: 10 };
@@ -33,22 +34,23 @@ const OLD_ANSWERS = 5;
 
 const allowedBuilders = (config) => (config.builders ? config.builders.map((one) => (typeof one === 'string' ? one : one.agent)) : [config.builder]);
 
-function send(config, to, type, re, subject, body, outcome) {
+function send(config, to, type, re, subject, body, outcome, usage) {
   const args = ['send', '--to', to, '--type', type, '--re', re, '--subject', oneLine(subject)];
   if (outcome) args.push('--outcome', outcome);
+  args.push(...usageArgs(usage));
   return mail(config, args, body);
 }
 
 // A result for reportTo carries its outcome. A task for the builder has none.
-function tell(config, to, type, re, subject, body, outcome) {
+function tell(config, to, type, re, subject, body, outcome, usage) {
   try {
-    return send(config, to, type, re, subject, body, outcome);
+    return send(config, to, type, re, subject, body, outcome, usage);
   } catch (err) {
     // The mailbox refused it: the thread is full, because the two sides go in circles, or the text quotes
     // a key. Never re-send the refused body in the fallback.
     const why = oneLine(err.message);
     // Without an outcome it was a task that can't be handed out, so a person has to take over.
-    return send(config, config.reportTo, 'result', re, 'A change needs a look', `The mailbox refused the full text: ${why}`, outcome ?? 'needs-person');
+    return send(config, config.reportTo, 'result', re, 'A change needs a look', `The mailbox refused the full text: ${why}`, outcome ?? 'needs-person', usage);
   }
 }
 
@@ -78,6 +80,13 @@ function personNote(config, { start, sha, person, keepCommits }) {
   let what = nameFiles(files);
   if (config.askAlways || !files.length) what = `all of its files${what && `, above all ${what}`}`;
   return `Only a person may merge this pull request, after a look at ${what}.${keepCommits ? ' Use "Create a merge commit" for it, because its commits have to be kept.' : ''}`;
+}
+
+// What a refused review took. The round counts the refusals of the thread too, because with several reviewers
+// each one knows only its own.
+function refusedUsage(config, note, verdict) {
+  const before = mail(config, ['thread', note.thread]).filter((msg) => msg.from === config.agent && msg.took?.rounds !== undefined);
+  return { ...verdict, rounds: Math.max(before.length + 1, Number.isInteger(verdict.rounds) ? verdict.rounds : 0) };
 }
 
 // Finds the mailbox task for this note and whether the thread asks to keep its commits.
@@ -179,7 +188,7 @@ async function publish(config, gh, file, from, { again, waiting, round }) {
       return '';
     }
     if (verdict.approve !== true) {
-      tell(config, builder, 'task', note.id, `Fix: ${note.title}`, `The review refused the change. Nothing is public yet. Fix it on the same branch.\n${tail(String(verdict.text))}`);
+      tell(config, builder, 'task', note.id, `Fix: ${note.title}`, `The review refused the change. Nothing is public yet. Fix it on the same branch.\n${tail(String(verdict.text))}`, undefined, refusedUsage(config, note, verdict));
       return 'sent back';
     }
     if (verdict.sha !== work) throw new Error('this is not the reviewed commit');

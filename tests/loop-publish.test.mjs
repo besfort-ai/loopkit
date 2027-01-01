@@ -239,6 +239,56 @@ test('nothing becomes public before the review, and a refusal goes back to the b
   assert.doesNotMatch(history, /refused/i, 'the refused version and its message stay on this machine');
 });
 
+test('a refused review is recorded with what it took and with the number of the round', async (t) => {
+  const s = await setup(t);
+  const verdict = (id) => JSON.parse(readFileSync(s.at('verdicts', `${id}.json`), 'utf8'));
+  s.handOver({ 'app.txt': 'two\n' });
+  s.claude(no);
+  await s.review();
+  const first = verdict(s.id);
+  assert.deepEqual([first.attempts, first.costUsd, first.model, first.lines, first.rounds], [1, 0.5, 'opus', 2, 1]);
+  assert.ok(first.minutes >= 0, String(first.minutes));
+  await s.publish();
+  const [fix] = s.fixes();
+  assert.deepEqual([fix.took.rounds, fix.took.costUsd, fix.took.model, fix.took.lines], [1, 0.5, 'opus', 2]);
+
+  s.handOver({ 'app.txt': 'three\n' }, { note: fix.id });
+  await s.review();
+  assert.equal(verdict(fix.id).rounds, 2);
+  await s.publish();
+  assert.deepEqual(s.fixes().map((task) => task.took.rounds), [1, 2]);
+});
+
+test('an approved review is no round of a refused one, and lines that look like the name of a file count', async (t) => {
+  const s = await setup(t);
+  const verdict = (id) => JSON.parse(readFileSync(s.at('verdicts', `${id}.json`), 'utf8'));
+  s.handOver({ 'app.txt': '-- a comment\n++ more\n' });
+  s.claude(yes);
+  await s.review();
+  assert.equal(verdict(s.id).lines, 3);
+  assert.equal('rounds' in verdict(s.id), false);
+  const { id: next } = s.mail(['send', '--as', 'lead', '--to', 'relay', '--type', 'task', '--re', s.id, '--subject', 'More'], 'x');
+  // Without the comment, which shows as "--- a comment".
+  s.git('build', 'push', '-q', 'origin', `${s.branch}:main`);
+  s.git('build', 'fetch', '-q', 'origin');
+  s.handOver({ 'app.txt': '++ more\n' }, { note: next });
+  s.claude(no);
+  await s.review();
+  assert.deepEqual([verdict(next).approve, verdict(next).lines, verdict(next).rounds], [false, 1, 1]);
+});
+
+test('a review without a result leaves out its cost, because nobody knows it', async (t) => {
+  const s = await setup(t);
+  s.handOver({ 'app.txt': 'two\n' });
+  writeFileSync(s.at('claude.mjs'), '#!/usr/bin/env node\nprocess.exit(1);\n');
+  chmodSync(s.at('claude.mjs'), 0o755);
+  await s.review();
+  const verdict = JSON.parse(readFileSync(s.at('verdicts', `${s.id}.json`), 'utf8'));
+  assert.deepEqual([verdict.approve, verdict.attempts, 'costUsd' in verdict], [false, 1, false]);
+  await s.publish();
+  assert.equal('costUsd' in s.fixes()[0].took, false);
+});
+
 function pushMain(s, file, text, from = 'origin/main') {
   s.git('build', 'checkout', '-q', '--detach', from);
   writeFileSync(s.at('build', file), text);

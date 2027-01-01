@@ -138,6 +138,14 @@ export const SKIPS_TESTS =/\[(skip ci|ci skip|no ci|skip actions|actions skip)\]
 // Counts added and removed lines in a unified diff (matching loop-review's limit check).
 export const changedLineCount = (diff) => diff.split('\n').filter((line) => /^[+-]/.test(line)).length;
 
+// The added and removed lines of a difference, without the lines that name its files. Undefined when git can't tell.
+export function linesBetween(config, ...range) {
+  const res = git(config.repo, [...DIFF, '--numstat', ...range, '--']);
+  // "-" stands for a file that has no lines.
+  const count = (line) => line.split('\t').slice(0, 2).reduce((sum, number) => sum + (Number(number) || 0), 0);
+  return res.ok ? res.out.split('\n').reduce((sum, line) => sum + count(line), 0) : undefined;
+}
+
 // Returns why this change may not become public, or an empty string.
 export function inspect(config, note, sha) {
   if (!sha) return 'its bundle is broken';

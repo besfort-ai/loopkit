@@ -500,6 +500,34 @@ test('a build that meets a usage limit goes on with another agent from the files
   assert.equal(s.team().build.agent, 'second');
 });
 
+test('the time, the cost and the model of a task move along when another agent takes it over', async (t) => {
+  // All the money of the task is spent, so the second agent parks it without a call of its own.
+  const { s, id } = hitLimit(t, { app: [{ ...half, cost: 5 }] }, {}, { before: (s) => s.write('app.run.json', { ...s.read('app.run.json'), model: 'opus' }) });
+  s.build('app');
+  const path = `app/outbox/${id}.saved`;
+  const saved = s.read(path);
+  assert.equal(saved.startedAt, s.read(`mail/receipts/app/${id}.json`).since);
+  s.write(path, { ...saved, startedAt: new Date(Date.parse(saved.startedAt) - 30 * 60_000).toISOString() });
+  s.give();
+  s.build('second');
+  assert.equal(s.calls('second').length, 0);
+  const { minutes, ...took } = s.messages('result')[0].took;
+  assert.deepEqual(took, { attempts: 1, costUsd: 5, model: 'opus', lines: 1 });
+  assert.ok(minutes >= 30 && minutes < 35, String(minutes));
+});
+
+test('a cost or a start that the first agent did not know stays not known after a takeover', async (t) => {
+  const { s, id } = hitLimit(t, { second: [build()] });
+  s.write(`app/work/${id}.state.json`, { costUsd: 0, lastFailure: '', costUnknown: true });
+  s.build('app');
+  const path = `app/outbox/${id}.saved`;
+  const { startedAt, ...saved } = s.read(path);
+  s.write(path, saved);
+  s.give();
+  s.build('second');
+  assert.deepEqual(s.messages('result')[0].took, { attempts: 1, model: 'sonnet', lines: 2 });
+});
+
 test('a merge, work to go on from and the words of the review move along too', async (t) => {
   const { s, id: old } = hitLimit(t, { app: [{ ...half, limit: 0, answer: { state: 'parked', title: 'Stuck', publicText: 'No.', workNotes: '', forPerson: '' } }], second: [build(), { ...half, write: { 'part.txt': 'more\n' } }] });
   s.build('app');
@@ -778,6 +806,8 @@ test('nobody takes a build over when nobody would be left to review it, and brok
   s.build('second');
   assert.equal(s.calls('second').length, 0);
   assert.match(s.messages('result')[0].body, /is missing or broken.*goes to the agent that has this branch/s);
+  assert.equal(s.messages('result')[0].took, undefined, 'what the first one spent is not known here');
+  assert.equal(s.mail(['stats', '--json']).agents.second.notKnown, 1);
   // The commits from before are with the first one, so what follows goes there.
   s.mail(['send', '--as', 'lead', '--to', 'app', '--type', 'task', '--re', id, '--subject', 'Once more'], 'Please.');
   s.know('app', { limit: 0 });

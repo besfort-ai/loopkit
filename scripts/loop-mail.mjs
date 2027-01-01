@@ -15,6 +15,8 @@ import { randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { ID, hasSecret, writeAtomic } from './lib/files.mjs';
+import { stats, statsText } from './lib/stats.mjs';
+import { USAGE, readUsage } from './lib/usage.mjs';
 
 const TYPES = ['task', 'question', 'answer', 'result', 'note'];
 const FINAL_STATES = ['done', 'parked'];
@@ -63,6 +65,11 @@ function parseMessage(text, from, id) {
     const at = line.indexOf(': ');
     if (at > 0) head[line.slice(0, at)] = line.slice(at + 2);
   }
+  // A field that doesn't fit counts as not there, so that a message is never lost over it.
+  const took = Object.entries(USAGE).flatMap(([name, { key }]) => {
+    const value = readUsage(name, head[key]);
+    return value === undefined ? [] : [[name, value]];
+  });
   return {
     id,
     from,
@@ -72,6 +79,8 @@ function parseMessage(text, from, id) {
     subject: head.subject || '',
     ...(head.outcome !== undefined && { outcome: head.outcome }),
     ...(head.priority !== undefined && { priority: Number(head.priority) }),
+    // On its own, because "attempts" next to a message are those of its receipt.
+    ...(took.length && { took: Object.fromEntries(took) }),
     body: trimBody(match[2]),
   };
 }
@@ -199,6 +208,14 @@ const commands = {
       if (!OUTCOMES.includes(outcome)) throw new MailError(`--outcome must be one of ${OUTCOMES.join(', ')}`, EXIT.usage);
     }
 
+    // What a run took. A result says it, and a task that sends a refused change back.
+    const usage = Object.entries(USAGE).flatMap(([name, { key }]) => {
+      if (opts[key] === undefined) return [];
+      if (type !== 'result' && type !== 'task') throw new MailError(`--${key} is only for type result or task`, EXIT.usage);
+      if (readUsage(name, opts[key]) === undefined) throw new MailError(`--${key} must be ${name === 'model' ? 'the name of a model' : 'a number of 0 or more'}`, EXIT.usage);
+      return [`${key}: ${opts[key]}\n`];
+    });
+
     const now = new Date().toISOString().replace(/[-:.]/g, '');
     const id = `${now}-${randomBytes(4).toString('hex')}`;
     let thread = id;
@@ -217,7 +234,7 @@ const commands = {
       }
     }
     const body = trimBody(readFileSync(0, 'utf8'));
-    const text = `---\nto: ${to}\ntype: ${type}\nthread: ${thread}\nsubject: ${subject}\n${outcome ? `outcome: ${outcome}\n` : ''}${priority === undefined ? '' : `priority: ${priority}\n`}---\n${body}\n`;
+    const text = `---\nto: ${to}\ntype: ${type}\nthread: ${thread}\nsubject: ${subject}\n${outcome ? `outcome: ${outcome}\n` : ''}${priority === undefined ? '' : `priority: ${priority}\n`}${usage.join('')}---\n${body}\n`;
     if (Buffer.byteLength(text) > MAX_BYTES) throw new MailError(`message is larger than ${MAX_BYTES} bytes`);
     if (hasSecret(text)) throw new MailError('message looks like it contains a secret');
     writeAtomic(join(root, 'mail', from, `${id}.md`), text, { exclusive: true });
@@ -258,14 +275,16 @@ const commands = {
     if (holder !== agent) throw new MailError(`message ${id} belongs to ${holder}`, EXIT.taken);
     if (old && FINAL_STATES.includes(old.state)) throw new MailError(`message ${id} is already ${old.state}`, EXIT.taken);
     if (old && old.state !== RELEASED && !opts.resume) throw new MailError(`message ${id} is already claimed (use --resume)`, EXIT.taken);
-    const receipt = { state: 'claimed', attempts: (old?.attempts ?? 0) + 1, at: new Date().toISOString(), ...(old?.releases && { releases: old.releases }) };
+    const at = new Date().toISOString();
+    // "since" is the first claim of this agent, which a later one keeps.
+    const receipt = { state: 'claimed', attempts: (old?.attempts ?? 0) + 1, at, since: old ? old.since : at, ...(old?.releases && { releases: old.releases }) };
     try {
       writeAtomic(receiptPath(root, agent, id), JSON.stringify(receipt) + '\n', { exclusive: !old });
     } catch (err) {
       if (err.code === 'EEXIST') throw new MailError(`message ${id} is already claimed`, EXIT.taken);
       throw err;
     }
-    return { ...msg, trust: trustOf(config, msg), attempts: receipt.attempts };
+    return { ...msg, trust: trustOf(config, msg), attempts: receipt.attempts, since: receipt.since };
   },
 
   // Gives a claimed message back unfinished, so that another agent can go on with it.
@@ -312,6 +331,15 @@ const commands = {
     const config = loadConfig(root);
     const { messages, problems } = readAll(root, config);
     return { messages: messages.map((m) => ({ ...m, receipt: receiptOf(root, config, m) })), problems, ...(config.teams && { teams: config.teams }) };
+  },
+
+  // What the tasks of the last days took, from the fields of the results.
+  stats(root, opts) {
+    const config = loadConfig(root);
+    const days = opts.days === undefined ? 7 : Number(opts.days || NaN);
+    if (!(days > 0)) throw new MailError('--days must be a number above 0', EXIT.usage);
+    const data = stats(readAll(root, config).messages, (msg) => workersOf(config, msg), days);
+    return opts.json ? data : statsText(data);
   },
 
   beat(root, opts) {
@@ -373,6 +401,9 @@ function main() {
       // For "finish": this agent did nothing for the message, so whoever had it before has the newest work.
       untouched: { type: 'boolean' },
       resume: { type: 'boolean' },
+      ...Object.fromEntries(Object.values(USAGE).map(({ key }) => [key, { type: 'string' }])),
+      days: { type: 'string' },
+      json: { type: 'boolean' },
     },
   });
   const [name, ...rest] = positionals;
@@ -381,7 +412,8 @@ function main() {
   }
   const root = resolve(values.root || process.env.LOOPKIT_MAIL || '.loop-mail');
   values.as ??= process.env.LOOPKIT_AGENT;
-  console.log(JSON.stringify(commands[name](root, values, rest), null, 2));
+  const out = commands[name](root, values, rest);
+  console.log(typeof out === 'string' ? out : JSON.stringify(out, null, 2));
 }
 
 try {
