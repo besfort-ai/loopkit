@@ -1,6 +1,6 @@
 # Running agents unattended
 
-Four small programs, plain Node.js 26 or newer and git 2.38 or newer, no other dependencies. Each has one job and only the keys for that job.
+Four small programs, plain Node.js 26 or newer and git 2.38 or newer, no other dependencies. Each has one job and only the keys for that job. For a machine that nobody looks after, see also [Without a person](without-a-person.md).
 
 Check `git --version` before you set them up or update them, because some systems still ship an older git, for example Ubuntu 22.04 with 2.34. With an older one, `loop-review` gives no verdict for a branch that holds a merge, and `loop-run` makes such a merge whenever it brings a branch up to date. `loop-publish` can't check the merge of a task that [keeps its commits](#keep-the-commits), so nobody hears that it was merged.
 
