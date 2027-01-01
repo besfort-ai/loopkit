@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import { hangingGit } from './hanging-git.mjs';
+import { killLeftovers } from './leftovers.mjs';
 
 const scripts = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts');
 const LINE = 'Merge: commit';
@@ -101,7 +102,10 @@ async function fakeGitHub(t, origin) {
 
 async function setup(t, extra = {}, body = 'Do it.') {
   const dir = mkdtempSync(join(tmpdir(), 'loop-publish-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    killLeftovers(dir);
+    rmSync(dir, { recursive: true, force: true });
+  });
   const at = (...parts) => join(dir, ...parts);
   const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: at(cwd), encoding: 'utf8' }).trim();
   mkdirSync(at('seed', 'tests'), { recursive: true });

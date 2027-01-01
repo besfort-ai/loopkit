@@ -15,6 +15,7 @@ import {
 } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { run, stopOnSignal } from './lib/proc.mjs';
 
 const DEFAULT_PROTECTED_HYBRID = [
   '.github/**',
@@ -183,21 +184,17 @@ function globToRegex(glob) {
   return new RegExp(re);
 }
 
-function runShell(command, cwd) {
+async function runShell(command, cwd) {
   const start = Date.now();
-  const res = spawnSync(command, {
-    cwd,
-    shell: true,
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  // In a process group of its own, so that what the command leaves in the background can be ended with it.
+  const res = await run(command, [], { cwd, shell: true, minutes: Infinity });
   return {
     command,
-    ok: res.status === 0,
-    exitCode: res.status ?? 1,
+    ok: res.code === 0,
+    exitCode: res.code ?? 1,
     durationMs: Date.now() - start,
-    stdout: res.stdout || '',
-    stderr: res.stderr || (res.error ? res.error.message : ''),
+    stdout: res.stdout,
+    stderr: res.stderr,
   };
 }
 
@@ -266,6 +263,11 @@ function getDiffStats(cwd) {
   };
 }
 
+// The handler of a signal can't run during synchronous work, such as the git calls above or writing the log. This
+// gives one that came in meanwhile its turn, and the handler then ends the gate. So it comes after such work and
+// before every exit with a result.
+const handleSignals = () => new Promise((done) => setImmediate(done));
+
 function resolvePolicy(config) {
   const autonomy = config.autonomy || 'full';
   const cp = config.checkpoints || {};
@@ -287,7 +289,7 @@ function appendJsonl(config, entry, cwd) {
   appendFileSync(full, JSON.stringify(entry) + '\n', 'utf8');
 }
 
-function main() {
+async function main() {
   const opts = parseArgs(process.argv.slice(2));
 
   if (opts.hookPreCommit) {
@@ -336,8 +338,10 @@ function main() {
 
   const startedAt = Date.now();
   const policy = resolvePolicy(config);
-  const testRes = runShell(config.test, cwd);
-  const buildRes = config.build ? runShell(config.build, cwd) : null;
+  // A stopped gate must not pass, so it doesn't end with 0.
+  stopOnSignal({ stopSeconds: 10, exitCode: 130 });
+  const testRes = await runShell(config.test, cwd);
+  const buildRes = config.build ? await runShell(config.build, cwd) : null;
 
   let escalation = [];
   let diff = { files: [], diffLines: 0, gitOk: true, gitWarning: null };
@@ -352,6 +356,8 @@ function main() {
       escalation.push(`diff size ${diff.diffLines} exceeds maxDiffLines ${policy.maxDiffLines}`);
     }
   }
+  // Ctrl+C ends git as well, so the diff may be incomplete. Nothing of a stopped gate is logged or reported.
+  await handleSignals();
 
   const ok = testRes.ok && (!buildRes || buildRes.ok);
   const failureClass = !testRes.ok ? 'test' : buildRes && !buildRes.ok ? 'build' : null;
@@ -387,6 +393,7 @@ function main() {
       logEntry.gitWarning = diff.gitWarning;
     }
     appendJsonl(config, logEntry, cwd);
+    await handleSignals();
   }
 
   if (opts.hookStop) {
@@ -396,9 +403,9 @@ function main() {
       const excerpt = combineOutput(failedRes, HOOK_OUTPUT_TAIL_CHARS);
       console.error(`loopkit gate failed on ${failed}. Fix the failure before stopping.`);
       if (excerpt) console.error(excerpt);
-      process.exit(2);
     }
-    process.exit(0);
+    await handleSignals();
+    process.exit(ok ? 0 : 2);
   }
 
   if (opts.json) {
@@ -423,7 +430,8 @@ function main() {
     }
   }
 
+  await handleSignals();
   process.exit(ok ? 0 : 1);
 }
 
-main();
+await main();

@@ -117,15 +117,19 @@ export function mustGit(cwd, args, env, input) {
 const running = new Set();
 let stopping = false;
 let grace = 10;
+let stopCode = 0;
+// For what a program left behind in its group, after it ended.
+const LEFTOVER_SECONDS = 2;
 
 // Ctrl+C reaches only the program itself, because run() gives every child its own process group. So this ends the
 // children first and then leaves. The work in progress never goes on in between, and its files stay as they are.
-export function stopOnSignal({ stopSeconds }) {
+export function stopOnSignal({ stopSeconds, exitCode = 0 }) {
   grace = stopSeconds;
+  stopCode = exitCode;
   const stop = () => {
     if (stopping) return;
     stopping = true;
-    if (!running.size) process.exit(0);
+    if (!running.size) process.exit(stopCode);
     for (const end of running) end();
   };
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, stop);
@@ -149,11 +153,12 @@ function addGroupsBelow(groups) {
   }
 }
 
-// Runs a program in its own process group. A timeout or a stop also ends what it started, as far as
-// addGroupsBelow() finds it: first with SIGTERM, then with SIGKILL.
+// Runs a program in its own process group. When it ends, what is still in that group is ended too: first with
+// SIGTERM, then with SIGKILL. A timeout or a stop does the same with the program and what it started, as far as
+// addGroupsBelow() finds it.
 export function run(command, args, { cwd, env, input = '', minutes, shell = false, onStopped }) {
   return new Promise((done) => {
-    const child = spawn(command, args, { cwd, env, shell, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(command, args, { cwd, env, shell, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
     const out = [];
     const err = [];
     // Both streams in the order they arrived. Whole lines only, so that one doesn't break a line of the other.
@@ -192,16 +197,33 @@ export function run(command, args, { cwd, env, input = '', minutes, shell = fals
       }, grace * 1000);
     };
     running.add(end);
-    const timer = setTimeout(() => {
-      timedOut = true;
-      end();
-    }, minutes * 60_000);
+    const timer =
+      Number.isFinite(minutes) &&
+      setTimeout(() => {
+        timedOut = true;
+        end();
+      }, minutes * 60_000);
     const closeOut = collect(child.stdout, out);
     const closeErr = collect(child.stderr, err);
     child.stdin.on('error', () => {});
     child.stdin.end(input);
-    const finish = (code, problem = '') => {
+    const left = () =>
+      [...groups].some((group) => {
+        try {
+          return process.kill(-group, 0);
+        } catch {
+          return false;
+        }
+      });
+    const finish = async (code, problem = '') => {
       clearTimeout(timer);
+      // After a timeout or a stop they have had their SIGTERM already.
+      const asked = Boolean(lastCall);
+      if (asked) addGroupsBelow(groups);
+      if (left()) {
+        if (!asked) kill('SIGTERM');
+        for (const until = Date.now() + Math.min(grace, LEFTOVER_SECONDS) * 1000; left() && Date.now() < until; ) await sleep(0.05);
+      }
       clearTimeout(lastCall);
       if (lastCall) addGroupsBelow(groups);
       kill('SIGKILL');
@@ -214,7 +236,7 @@ export function run(command, args, { cwd, env, input = '', minutes, shell = fals
         } catch (e) {
           console.error(`could not note the stopped run: ${e.message}`);
         }
-        if (!running.size) process.exit(0);
+        if (!running.size) process.exit(stopCode);
         return;
       }
       closeOut();
