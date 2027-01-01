@@ -2226,3 +2226,25 @@ test('without the cost of an attempt that ran out of time the cost of the task i
   const { minutes, ...took } = s.reports()[0].took;
   assert.deepEqual(took, { attempts: 2, model: 'sonnet', lines: 1 });
 });
+
+const COUNTED = { run: 'echo "passed: $(cat new.txt)"', expect: '^passed: (\\d+)$', atLeast: 200 };
+
+test('a check that ends well but ran too little is sent back like any failed check', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': '0\n' }, out: done() }, { write: { 'new.txt': '250\n' }, out: done() }], { checks: [COUNTED] });
+  const { id: task } = s.send();
+  const res = s.run();
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(s.calls()[1].prompt, /found 0, expected at least 200[^\n]*\npassed: 0/);
+  assert.equal(s.relay().done, 1);
+  const note = JSON.parse(readFileSync(join(s.dir, 'outbox', `${task}.json`), 'utf8'));
+  assert.equal(note.checkSummary, `Passed checks (1): ${COUNTED.run}`);
+});
+
+test('a check with a bad pattern stops the start with a clear message', (t) => {
+  const s = setup(t, [], { checks: [{ run: 'true', expect: '(' }] });
+  s.send();
+  const res = s.run();
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /loop-run: check 1 of checks: "expect" is not a valid pattern/);
+  assert.equal(s.calls().length, 0);
+});
