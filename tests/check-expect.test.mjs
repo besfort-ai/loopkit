@@ -32,8 +32,11 @@ test('a first group without a number fails', () => {
 });
 
 test('a pattern that takes too long on the output is given up', () => {
+  // Harmless on a short line. On a long one without "passed" the work grows with the fourth power of its length.
+  const slow = check('.*,.*,.*passed');
+  assert.equal(unmet(slow, '1 failed, 2 skipped, 3 passed'), '');
   const started = Date.now();
-  assert.match(unmet(check('(a+)+$'), `${'a'.repeat(60)}!`, 0.2), /took longer than 0\.2 seconds/);
+  assert.match(unmet(slow, ','.repeat(20_000), 0.2), /took longer than 0\.2 seconds/);
   assert.ok(Date.now() - started < 10_000);
 });
 
