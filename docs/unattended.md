@@ -129,6 +129,7 @@ A full disk makes checks fail although the work is fine. So `loop-run` looks at 
 - Each program has its own limit. With USD 20 for both, they can spend USD 40 together. A limit for everything belongs into your Claude account.
 - Before each call to Claude the program looks at what is left, and a call gets no more than that. With nothing left it shows `waiting` with the reason and the time when the oldest cost falls out, and goes on by itself then. No task is parked for it and no attempt is counted. `STOP` keeps a task that hasn't started from starting.
 - A run that uses up what is left of the day is waiting too, not over the money limit of the task. `loop-run` keeps the files and goes on with them later. What the run cost still counts for `maxTaskUsd`.
+- A run that a stop of `loop-run` ends counts for both limits with the cost it still reports.
 - A review that the day limit cut off gives no verdict. It starts again when `maxReviewUsd` is free, or all of `maxDayUsd` if that is less.
 - Keep `maxDayUsd` well above `maxTaskUsd` and `maxReviewUsd`. A review that needs more than `maxDayUsd` never gets a verdict.
 - `reportTo` gets one message of type `note`, without an outcome, each time the limit is reached.
@@ -235,6 +236,35 @@ A result with the outcome `merged` or `merged-needs-person` holds the link of th
 A program that closes tasks closes them on `merged` or `unchanged` only, never on `merged-needs-person`. A value it doesn't know means that a person has to look, never that the task is finished. `loop-mail` does the same: it doesn't deliver a message with an unknown value, and `inbox` and `status` list it under `problems`. So update such a program, and every copy of `loop-mail` that reads the mailbox, before the programs that send a new value.
 
 Your own agents can set it with `loop-mail send --type result --outcome <value>`. Other values, and the option on other types, are refused. A result without the field is still valid.
+
+## What a task took
+
+Results of `loop-run` and refused reviews say in numbers what they took. Nothing of the text of a task is in these fields, and `loop-publish` puts none of them into anything public.
+
+| In a verdict, and in `took` of a message from `inbox` or `thread` | Header and option of `loop-mail send` | In a result of `loop-run` | In a verdict of `loop-review` |
+| --- | --- | --- | --- |
+| `minutes` | `minutes` | From the first start of the task to its end, with all waiting. | From the first start of the review to the verdict. |
+| `attempts` | `attempts` | Attempts at the task as `maxAttempts` counts them, so also those that were cut off. | Calls to Claude for this verdict. 0 when it was refused without one. |
+| `costUsd` | `cost-usd` | Estimated cost of all attempts. | Estimated cost of all those calls. |
+| `model` | `model` | The model of the last attempt, as named in the settings. | The model of the review. |
+| `lines` | `lines` | Added and removed lines on the branch of the task compared with the base branch. | Added and removed lines of the reviewed difference. |
+| `rounds` | `rounds` | Not there. | Only for a refused change: how often a change of its thread has been refused here, this time included. |
+
+A field that isn't known is left out. So there is no cost when one of the calls ended without reporting its own, for example after a power cut, and no field at all when the saved work of another agent is missing or broken. A value that doesn't fit is refused by `send` and ignored in a message that is read. A reviewer that is restarted in the middle of a review counts from the restart. When the review refuses a change, `loop-publish` puts these fields on the task that sends it back. Its `rounds` counts at least the refusals of the thread, also those by other reviewers. Update `loop-mail` together with the programs that send these fields, because an older one refuses the options.
+
+```sh
+node scripts/loop-mail.mjs stats --days 7 --root /srv/mail
+node scripts/loop-mail.mjs stats --days 7 --root /srv/mail --json
+```
+
+`stats` prints a table of the last days (default 7), and with `--json` the same as data. A task here is a thread, as far as one agent worked on it, so a fix after a review belongs to the task it fixes. For each agent it shows:
+
+- the tasks finished and parked, by the last result in these days.
+- the tasks that a review refused at least once.
+- the middle (median) and the largest time and cost of a task, with its runs in these days added up.
+- `not known` (`notKnown` as data): tasks without a known time or cost, for example from an older `loop-run`. They are counted, but a sum that lacks a part is left out of the middle and the largest.
+
+Below are the five most expensive tasks with the id of their thread (`loop-mail thread <id>` shows it). Time and cost are those of `loop-run`. The cost of reviews is in the verdicts and is not added.
 
 ## loop-review
 

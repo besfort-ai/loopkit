@@ -15,10 +15,11 @@ import { askClaude } from './lib/claude.mjs';
 import { LIMIT_SUBJECT, dayBudget, limitMessage } from './lib/day-budget.mjs';
 import { hasSecret, writeAtomic } from './lib/files.mjs';
 import { inspectCommits, newCommits, newMerges, readCommit } from './lib/keep-commits.mjs';
-import { OUTBOX_DEFAULTS, changedLineCount, collect, inspect, meetingPoint, readRegular, unpack } from './lib/outbox.mjs';
+import { OUTBOX_DEFAULTS, changedLineCount, collect, inspect, linesBetween, meetingPoint, readRegular, unpack } from './lib/outbox.mjs';
 import { DIFF, baseRef, fence, findForbidden, git, loadConfig, mail, mustGit, sleep, stopOnSignal } from './lib/proc.mjs';
 import { textProblem } from './lib/public-text.mjs';
 import { ownTurns, writeCard } from './lib/team.mjs';
+import { minutesSince } from './lib/usage.mjs';
 import { readVisibility } from './lib/visibility.mjs';
 
 const DEFAULTS = {
@@ -165,8 +166,21 @@ function isFollowUpRound(config, note) {
   return false;
 }
 
-// "turn" comes from the publisher, when several agents may review.
-async function review(config, day, note, bundle, isPrivate, turn) {
+// How many reviews here have refused a change of this thread, with the one that does so now.
+function reviewRound(config, { id, thread }) {
+  const others = (existsSync(config.verdicts) ? readdirSync(config.verdicts) : []).filter((file) => file.endsWith('.json') && file !== `${id}.json`);
+  return 1 + others.filter((file) => {
+    try {
+      const old = JSON.parse(readRegular(join(config.verdicts, file), 256 * 1024));
+      return old.thread === thread && old.approve === false;
+    } catch {
+      return false;
+    }
+  }).length;
+}
+
+// "turn" comes from the publisher, when several agents may review. "took" collects what the review takes.
+async function review(config, day, note, bundle, isPrivate, turn, took) {
   const sha = await unpack(config, note, bundle);
   const main = mustGit(config.repo, ['rev-parse', '--verify', baseRef(config)]);
   const problem = inspect(config, note, sha);
@@ -180,6 +194,7 @@ async function review(config, day, note, bundle, isPrivate, turn) {
   // The same change can be in the difference at the end and in its commits, so the larger of the two counts.
   const history = [...commits.flatMap(({ text, isMerge, diff: own }) => [text, isMerge ? '' : own]), ...merges.byHand.map(({ diff: own }) => own)].join('\n');
   const lines = Math.max(...[diff, history].map(changedLineCount));
+  took.lines = linesBetween(config, start, sha);
   const followUp = config.fixGraceLines > 0 && (turn ? turn.followUp === true : isFollowUpRound(config, note));
   const maxLines = config.maxDiffLines + (followUp ? config.fixGraceLines : 0);
   if (lines > maxLines) {
@@ -206,11 +221,17 @@ async function review(config, day, note, bundle, isPrivate, turn) {
   mustGit(config.repo, ['worktree', 'add', '--quiet', '--detach', tree, sha]);
   try {
     const { model, effort } = chooseReviewModel(config, sha, start, lines, note.keepCommits);
+    took.attempts += 1;
+    took.model = model;
     const result = await whileRunning(() => askClaude(config, {
       cwd: tree,
       prompt: buildPrompt(config, note, diff, isPrivate, commits, merges),
       budget: granted,
-      spent: day.book,
+      spent: (usd, isKnown) => {
+        took.costUsd += usd;
+        if (!isKnown) took.costUnknown = true;
+        day.book(usd);
+      },
       schema: VERDICT_SCHEMA,
       minutes: config.reviewMinutes,
       model,
@@ -226,12 +247,12 @@ async function review(config, day, note, bundle, isPrivate, turn) {
       day.blocked = checkDay(config, day, note.id);
       return null;
     }
-    if (result.kind !== 'answer') return { approve: false, text: `The review gave no result (${result.kind}).`, costUsd: result.costUsd };
+    if (result.kind !== 'answer') return { approve: false, text: `The review gave no result (${result.kind}).` };
     const approve = result.answer.approve && !result.answer.findings.some((f) => f.blocking);
     const text = asText(result.answer);
     const leak = hasSecret(text) || findForbidden(config.forbidden, { text });
     // The publisher sends out this commit only, and makes sure that GitHub merges from the same point.
-    return { approve, sha, start, main, everyCommit: note.keepCommits, text: leak ? 'The review text is held back because it quotes something private.' : text, costUsd: result.costUsd };
+    return { approve, sha, start, main, everyCommit: note.keepCommits, text: leak ? 'The review text is held back because it quotes something private.' : text };
   } finally {
     git(config.repo, ['worktree', 'remove', '--force', tree]);
   }
@@ -240,7 +261,7 @@ async function review(config, day, note, bundle, isPrivate, turn) {
 // Saves reading every old bundle again each minute. A changed file has a new ctime.
 const fingerprint = (outbox, file) => [join(outbox, file), join(outbox, file.replace(/json$/, 'bundle'))].map((path) => `${path} ${lstatSync(path).ctimeMs}`).join();
 
-async function pass(config, day, seen, show) {
+async function pass(config, day, seen, tries, show) {
   let failures = 0;
   try {
     config.team = ownTurns(config);
@@ -277,14 +298,20 @@ async function pass(config, day, seen, show) {
         // Another agent may have taken it over since this round began.
         const isTakenOver = () => turn && ownTurns(config)?.reviews[note.id]?.digest !== digest;
         if (isTakenOver()) continue;
-        const verdict = await review(config, day, note, bundle, visibility.private, turn);
+        // Kept while a review has to be tried again, so that the verdict counts all of it.
+        const took = tries.get(digest) ?? { start: new Date().toISOString(), attempts: 0, costUsd: 0 };
+        tries.set(digest, took);
+        const verdict = await review(config, day, note, bundle, visibility.private, turn, took);
         if (!verdict) continue;
         if (isTakenOver()) {
           console.log(`${new Date().toISOString()} ${note.id} the review came too late and is dropped, because another agent has it now`);
           continue;
         }
-        writeAtomic(path, JSON.stringify({ digest, thread: note.thread, at: new Date().toISOString(), private: visibility.private, ...verdict }, null, 2) + '\n');
-        console.log(`${new Date().toISOString()} ${note.id} ${verdict.approve ? 'approved' : 'refused'} USD ${(verdict.costUsd ?? 0).toFixed(4)}`);
+        tries.delete(digest);
+        const { start, costUnknown, ...used } = took;
+        const usage = { minutes: minutesSince(start), ...used, ...(costUnknown && { costUsd: undefined }), ...(!verdict.approve && { rounds: reviewRound(config, note) }) };
+        writeAtomic(path, JSON.stringify({ digest, thread: note.thread, at: new Date().toISOString(), private: visibility.private, ...verdict, ...usage }, null, 2) + '\n');
+        console.log(`${new Date().toISOString()} ${note.id} ${verdict.approve ? 'approved' : 'refused'} USD ${took.costUsd.toFixed(4)}`);
       } finally {
         rmSync(bundle, { force: true });
       }
@@ -309,6 +336,7 @@ async function main() {
     day.mail = given.length === 3;
   }
   const seen = new Map();
+  const tries = new Map();
   // The first round can take as long as its reviews.
   if (day.mail) beat(config, 'working', 'Starting');
   // For the publisher, also while a review runs, or it would take this agent for gone. The next one follows soon, so
@@ -324,7 +352,7 @@ async function main() {
   setInterval(show, Math.min(config.pollSeconds, 55) * 1000).unref();
   for (;;) {
     day.blocked = null;
-    const failures = await pass(config, day, seen, show);
+    const failures = await pass(config, day, seen, tries, show);
     // At once, because a review that met a usage limit can go to another agent.
     show();
     // Says so when the reviews of this round have reached the limit for the day.

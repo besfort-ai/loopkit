@@ -147,8 +147,17 @@ export async function loadWork(config, msg, tree, drop) {
     git(config.repo, ['update-ref', '-d', `refs/incoming/turn/${msg.id}`]);
   }
   const { costUsd, attempt } = saved;
+  const isCost = Number.isFinite(costUsd) && costUsd >= 0;
   return {
     attempt: Number.isInteger(attempt) && attempt > 0 ? attempt : 1,
-    state: { costUsd: Number.isFinite(costUsd) && costUsd >= 0 ? costUsd : 0, lastFailure: text(saved.lastFailure), lastText: text(saved.lastText) },
+    state: {
+      costUsd: isCost ? costUsd : 0,
+      ...((!isCost || saved.costUnknown) && { costUnknown: true }),
+      lastFailure: text(saved.lastFailure),
+      lastText: text(saved.lastText),
+      // For the report. A time or a name that doesn't fit is left out there.
+      ...(Number.isFinite(Date.parse(text(saved.startedAt))) && { startedAt: saved.startedAt }),
+      ...(text(saved.model) && { model: saved.model }),
+    },
   };
 }

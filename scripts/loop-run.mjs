@@ -19,12 +19,13 @@ import { isDiskFull, lowDisk, wrote } from './lib/disk.mjs';
 import { ID, hasSecret, writeAtomic } from './lib/files.mjs';
 import { asksToKeepCommits } from './lib/keep-commits.mjs';
 import { branchCleaner } from './lib/old-branches.mjs';
-import { changedLineCount } from './lib/outbox.mjs';
+import { changedLineCount, linesBetween } from './lib/outbox.mjs';
 import { DIFF, Unavailable, baseRef, cleanEnv, fence, findForbidden, fitReport, git, loadConfig, mail, mustGit, mustNetworkGit, networkGit, oneLine, run, signoffArgs, sleep, stopOnSignal } from './lib/proc.mjs';
 import { MAX_PUBLIC_TEXT, textProblem } from './lib/public-text.mjs';
 import { byUrgency, givenBuild, wantedBuild, writeCard } from './lib/team.mjs';
 import { MAX_TAKEOVERS, checkMinutes, isLong, loadWork, saveWork } from './lib/takeover.mjs';
 import { SECRET, cleanSandboxStubs, commitSafe, continueFrom, keepWork, openConflicts, stagedHasSecret } from './lib/unfinished.mjs';
+import { minutesSince, usageArgs } from './lib/usage.mjs';
 import { readVisibility } from './lib/visibility.mjs';
 
 const DEFAULTS = {
@@ -270,9 +271,9 @@ function handOver(config, msg, tree, result, keepCommits, passedChecks = []) {
 
 // Answers go back to who asked. Results always go to the lead, also for work the publisher sent back.
 // "always" is what still has to arrive when the mailbox refuses the body.
-function report(config, msg, type, subject, body, outcome, always) {
+function report(config, msg, type, subject, body, outcome, always, usage) {
   const args = ['send', '--to', type === 'answer' ? msg.from : config.reportTo, '--type', type, '--re', msg.id, '--subject', oneLine(subject)];
-  if (type === 'result') args.push('--outcome', outcome);
+  if (type === 'result') args.push('--outcome', outcome, ...usageArgs(usage));
   try {
     mail(config, args, body);
   } catch (err) {
@@ -280,6 +281,9 @@ function report(config, msg, type, subject, body, outcome, always) {
     mail(config, args, [`The full text was refused by the mailbox: ${oneLine(err.message)}`, always].filter(Boolean).join('\n\n'));
   }
 }
+
+// The added and removed lines of the branch of a task, or undefined when git can't tell.
+const linesOf = (config, thread) => (ID.test(thread) ? linesBetween(config, '--merge-base', baseRef(config), `refs/heads/${treeOf(config, thread).branch}`) : undefined);
 
 // For what is outside and not the task's fault: says so, and waits a little longer each time.
 function waiter(config) {
@@ -307,6 +311,8 @@ async function waitForMoney(config, { reason, until }) {
 async function handle(config, day, msg) {
   const statePath = join(config.work, `${msg.id}.state.json`);
   let state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : { costUsd: 0, lastFailure: '' };
+  // The program was ended so hard during a call that nobody noted what the call has cost.
+  if (state.calling) Object.assign(state, { calling: false, costUnknown: true });
   // Costs that are not in the file for the day yet.
   let unbooked = 0;
   const book = () => {
@@ -353,7 +359,11 @@ async function handle(config, day, msg) {
         }
       }
     }
-    report(config, msg, readOnly ? 'answer' : 'result', subject, body, outcome, always);
+    const { startedAt, attempts, model, costUnknown } = state;
+    const costUsd = costUnknown ? undefined : Math.round(state.costUsd * 10_000) / 10_000;
+    // Without the saved work of another agent nothing is known about what that one did.
+    const usage = readOnly || state.broken ? {} : { minutes: minutesSince(startedAt), attempts, costUsd, model, lines: linesOf(config, msg.thread) };
+    report(config, msg, readOnly ? 'answer' : 'result', subject, body, outcome, always, usage);
     mail(config, ['finish', msg.id, '--state', final, '--cost', state.costUsd.toFixed(4), '--note', oneLine(subject), ...(state.untouched ? ['--untouched'] : [])]);
     rmSync(statePath, { force: true });
     return final;
@@ -407,8 +417,8 @@ async function handle(config, day, msg) {
     state.paused = true;
     if (!trySave()) return false;
     try {
-      const { costUsd, lastFailure, lastText } = state;
-      const problem = saveWork(config, tree, msg, { attempt, costUsd, lastFailure, lastText });
+      const { costUsd, costUnknown, lastFailure, lastText, startedAt, model: used } = state;
+      const problem = saveWork(config, tree, msg, { attempt, costUsd, costUnknown, lastFailure, lastText, startedAt, model: used });
       if (problem) throw new Error(problem);
       mail(config, ['release', msg.id]);
     } catch (err) {
@@ -429,7 +439,8 @@ async function handle(config, day, msg) {
       // Without the work of the other agent, the branch of the task is with that one only.
       const untouched = Boolean(saved.problem) && msg.savedIn !== config.outbox;
       // The attempts of all agents count together, and going on in the middle of one is no new one.
-      state = { costUsd: 0, lastFailure: '', ...saved.state, broken: saved.problem, untouched, takeovers: msg.takeovers, free: msg.attempts + 1 - (saved.attempt ?? 1) };
+      // Null says that the first start is not known. The claim of this agent is a later one.
+      state = { costUsd: 0, lastFailure: '', startedAt: null, attempts: saved.attempt, ...saved.state, broken: saved.problem, untouched, takeovers: msg.takeovers, free: msg.attempts + 1 - (saved.attempt ?? 1) };
       save();
     } catch (err) {
       const reason = `the saved work of another agent can't be taken over: ${oneLine(err.message)}`;
@@ -443,6 +454,8 @@ async function handle(config, day, msg) {
     await waitForSpace(false);
     const claim = mail(config, ['claim', msg.id, ...(claimed ? ['--resume'] : [])]);
     claimed = true;
+    // From the first start, also over restarts and agents that took over.
+    if (state.startedAt === undefined) state.startedAt = claim.since;
     // A claim after a restart that happened while waiting for money or space is no attempt.
     if (state.paused) {
       state.free = (state.free ?? 0) + 1;
@@ -451,10 +464,15 @@ async function handle(config, day, msg) {
     }
     if (state.broken) return park(`Parked: the saved work can't be used: ${msg.subject}`, { fact: state.broken });
     const attempt = claim.attempts - (state.free ?? 0);
-    if (attempt > config.maxAttempts) {
+    // An attempt that left no trace here can have cost something, and nobody knows with which model.
+    if (attempt - 1 > (state.attempts ?? 0)) Object.assign(state, { costUnknown: true, model: undefined });
+    const isOver = attempt > config.maxAttempts;
+    state.attempts = isOver ? attempt - 1 : attempt;
+    if (isOver) {
       const why = state.lastFailure || 'The run was cut off each time.';
       return park(`Parked after ${config.maxAttempts} attempts: ${msg.subject}`, { why, text: state.lastText });
     }
+    trySave();
     const draft = continueFrom(config, msg);
     if (draft.problem) return park("Parked: the branch to continue from can't be used", { fact: draft.problem });
     // Within this claim, so that waiting is not counted as an attempt.
@@ -496,14 +514,20 @@ async function handle(config, day, msg) {
         keepCommits = asksToKeepCommits(history, msg.to);
         const prompt = buildPrompt(config, msg, history, tree, state.lastFailure, draft.note, visibility.private, keepCommits);
         const { model, effort } = chooseModel(config, msg, history, attempt);
+        // Before the call, because a power cut leaves no time to note anything.
+        Object.assign(state, { model, calling: true });
+        await saveOrWait();
         result = await askClaude(config, {
           cwd: tree.path,
           prompt,
           budget: granted,
           // At once, because a stop ends the program right after this. Without room the next save writes it.
-          spent: (usd) => {
+          spent: (usd, isKnown) => {
             unbooked += usd;
-            wrote(book);
+            state.costUsd += usd;
+            if (!isKnown) state.costUnknown = true;
+            state.calling = false;
+            trySave();
           },
           schema: RESULT_SCHEMA,
           minutes: config.taskMinutes,
@@ -515,7 +539,6 @@ async function handle(config, day, msg) {
         if (result.kind === 'over-budget' && granted < budget) {
           // All that was granted counts as used, also when the reported cost says a little less.
           unbooked += Math.max(0, granted - result.costUsd);
-          state.costUsd += result.costUsd;
           await saveOrWait();
           tree.note = `${tree.note} The work was stopped in the middle. Its changes are still here, check them first.`.trim();
           continue;
@@ -525,7 +548,6 @@ async function handle(config, day, msg) {
           result = { ...result, kind, title: oneLine(title), publicText, workNotes: shorten(workNotes.trim()), forPerson: shorten(forPerson.trim(), MAX_FOR_PERSON) };
         }
       }
-      state.costUsd += result.costUsd;
       await saveOrWait();
       // Says so at once when this call has reached the limit for the day.
       checkDay(config, day);

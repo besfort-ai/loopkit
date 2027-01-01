@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -220,4 +220,93 @@ test('a result without an outcome is still read, one written by hand with a wron
   const inbox = ok('project', ['inbox']);
   assert.deepEqual(inbox.messages.map((m) => [m.id.slice(-1), 'outcome' in m]), [['1', false]]);
   assert.deepEqual(inbox.problems.map((p) => p.reason), ['unknown outcome "finished"', 'only a result has an outcome']);
+});
+
+const resultArgs = (more = []) => ['send', '--to', 'project', '--type', 'result', '--subject', 'Secret plan', ...more];
+const fields = (minutes, cost, more = []) => ['--minutes', String(minutes), '--attempts', '1', '--cost-usd', String(cost), '--model', 'sonnet', '--lines', '10', ...more];
+
+test('a message keeps the fields for programs, and refuses anything but numbers and a model name', (t) => {
+  const { run, ok } = mailbox(t);
+  const { id } = ok('project', task, 'x');
+  ok('relay', resultArgs(['--re', id, ...fields(1.5, 0.25)]), 'x');
+  const [msg] = ok('project', ['inbox']).messages;
+  assert.deepEqual(msg.took, { minutes: 1.5, attempts: 1, costUsd: 0.25, model: 'sonnet', lines: 10 });
+  for (const bad of [['--minutes', 'long'], ['--cost-usd', '-1'], ['--attempts', '1.5'], ['--model', 'two words'], ['--rounds', '']]) {
+    assert.notEqual(run('relay', resultArgs(bad), 'x').code, 0, bad.join(' '));
+  }
+  assert.notEqual(run('relay', ['send', '--to', 'project', '--type', 'note', '--subject', 'x', '--minutes', '1'], 'x').code, 0);
+});
+
+test('a claim says since when the agent has the message, and a later one keeps it', (t) => {
+  const { root, ok } = mailbox(t);
+  const { id } = ok('project', task, 'x');
+  const path = join(root, 'receipts', 'relay', `${id}.json`);
+  const { since } = ok('relay', ['claim', id]);
+  assert.ok(Math.abs(Date.now() - Date.parse(since)) < 60_000, since);
+  const first = '2026-01-01T00:00:00.000Z';
+  writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), since: first }));
+  const again = ok('relay', ['claim', id, '--resume']);
+  assert.deepEqual([again.since, again.attempts], [first, 2]);
+  assert.equal(JSON.parse(readFileSync(path, 'utf8')).since, first);
+
+  // A claim from before there was this field. When it was is not known.
+  writeFileSync(path, JSON.stringify({ state: 'claimed', attempts: 1, at: first }));
+  assert.equal('since' in ok('relay', ['claim', id, '--resume']), false);
+});
+
+test('the middle of an even number of tasks is rounded', (t) => {
+  const { root, ok } = mailbox(t);
+  for (const [minutes, cost] of [[0.1, 0.1], [0.2, 0.2]]) {
+    const { id } = ok('project', task, 'x');
+    ok('relay', resultArgs(['--re', id, ...fields(minutes, cost)]), 'x');
+  }
+  const { relay } = ok(null, ['stats', '--json']).agents;
+  assert.deepEqual([relay.minutes, relay.costUsd], [{ middle: 0.15, largest: 0.2 }, { middle: 0.15, largest: 0.2 }]);
+  const table = spawnSync(process.execPath, [SCRIPT, 'stats', '--root', root], { encoding: 'utf8' });
+  assert.match(table.stdout, / 0\.15 \/ 0\.2 /);
+});
+
+test('stats counts the tasks of each agent, with time and cost, and no text of a task', (t) => {
+  const { root, run, ok } = mailbox(t);
+  const give = (to = 'relay') => ok('project', ['send', '--to', to, '--type', 'task', '--subject', 'Secret plan'], 'Secret plan').id;
+  const report = (re, outcome, more = [], as = 'relay') => ok(as, resultArgs(['--re', re, '--outcome', outcome, ...more]), 'Secret plan');
+
+  const cheap = give();
+  report(cheap, 'built', fields(10, 1));
+  // A review refused it, and the fix belongs to the same task.
+  const fix = ok('project', ['send', '--to', 'relay', '--type', 'task', '--subject', 'Fix', '--re', cheap, '--rounds', '1'], 'x').id;
+  report(fix, 'built', fields(5, 2, ['--lines', '30']));
+  const dear = give();
+  report(dear, 'parked', fields(100, 9));
+  const middle = give();
+  report(middle, 'unchanged', fields(20, 4));
+  const old = give('app');
+  report(old, 'built', [], 'app');
+  // What the publisher says about a task is no run of it.
+  ok('project', ['send', '--to', 'relay', '--type', 'result', '--subject', 'x', '--re', cheap, '--outcome', 'merged'], 'x');
+
+  const data = ok(null, ['stats', '--days', '7', '--json']);
+  assert.deepEqual(data.agents.relay, { finished: 2, parked: 1, refused: 1, notKnown: 0, minutes: { middle: 20, largest: 100 }, costUsd: { middle: 4, largest: 9 } });
+  assert.deepEqual(data.agents.app, { finished: 1, parked: 0, refused: 0, notKnown: 1, minutes: null, costUsd: null });
+  assert.deepEqual(data.top.map((row) => row.task), [dear, middle, cheap]);
+  assert.deepEqual(data.top[2], { task: cheap, agent: 'relay', costUsd: 3, minutes: 15, attempts: 2, model: 'sonnet', lines: 30, rounds: 1 });
+  assert.doesNotMatch(JSON.stringify(data), /Secret/);
+
+  const table = spawnSync(process.execPath, [SCRIPT, 'stats', '--root', root], { encoding: 'utf8' });
+  assert.equal(table.status, 0, table.stderr);
+  assert.match(table.stdout, /relay\s+2\s+1\s+1\s+0\s+20 \/ 100\s+4\.00 \/ 9\.00/);
+  assert.match(table.stdout, /app\s+1\s+0\s+0\s+1\s+not known\s+not known/);
+  assert.match(table.stdout, new RegExp(`${dear}\\s+relay\\s+9\\.00`));
+  assert.doesNotMatch(table.stdout, /Secret/);
+  assert.notEqual(run(null, ['stats', '--days', 'x']).code, 0);
+});
+
+test('stats leaves out what is older than the days asked for', (t) => {
+  const { root, ok } = mailbox(t);
+  mkdirSync(join(root, 'mail', 'project'), { recursive: true });
+  mkdirSync(join(root, 'mail', 'relay'), { recursive: true });
+  const old = '20200101T000000000Z-00000000';
+  writeFileSync(join(root, 'mail', 'project', `${old}.md`), `---\nto: relay\ntype: task\nsubject: x\n---\nx\n`);
+  writeFileSync(join(root, 'mail', 'relay', '20200101T000000001Z-00000000.md'), `---\nto: project\ntype: result\nthread: ${old}\nsubject: x\n---\nx\n`);
+  assert.deepEqual(ok(null, ['stats', '--days', '7', '--json']).agents, {});
 });
