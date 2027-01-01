@@ -77,7 +77,7 @@ Then its commits go out unchanged, the review covers each of them, and the pull 
 
 When the repository asks for a sign-off on every commit, set `"signoff": true` in the settings of `loop-run`. It then adds `Signed-off-by` with its git name and email to every commit it makes, also to its merges of the base branch. It is off by default. See [Sign-off](docs/unattended.md#sign-off).
 
-These scripts need Node.js 26 and git 2.38, or newer. Read [docs/unattended.md](docs/unattended.md) first. It also says what this does not protect you from.
+These scripts need Node.js 26 and git 2.38, or newer. Read [docs/unattended.md](docs/unattended.md) first. It also says what this does not protect you from. To run the loop on a machine that nobody looks after, see [Without a person](docs/without-a-person.md).
 
 ## Backlog format
 
