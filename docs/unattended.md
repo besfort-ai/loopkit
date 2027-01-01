@@ -85,6 +85,7 @@ A verdict from an older version doesn't name the kind and counts as made for a p
 - A task ends as done or as parked. It is parked after `maxAttempts`, at `maxTaskUsd`, or when the agent needs something only you have. Its work is kept, see [below](#unfinished-work).
 - Before a task starts, all branches are fetched, and those deleted at the origin go. So a task can begin from `origin/<branch>` without network or sign-in. Its worktree still begins at the newest `main`. If only the other branches can't be fetched, the log says so once and the task goes on.
 - The costs are the estimates Claude Code reports, not your bill.
+- A command can end with exit 0 although it tested nothing. [Say what its output has to show](#what-a-check-has-to-print).
 - When a check fails, the builder and the report get at most 8,000 characters: the first lines that look like an error (from Go, Node's test runner, compilers such as TypeScript's, or Python) with some lines around them, and the end of the output. Without such a line it is the beginning and the end. What is left out is marked, colour codes are removed, and `No space left on device` is named in the first line.
 - The full output of the last failed check is in `work/<thread id>.check.log`, and the report of a parked task names it. The next run of the checks for this task replaces or removes it, and it goes when the task is finished. Output that looks like it holds a secret is not written there, shown to the builder or put into the report, which says so.
 - A usage limit or an outage isn't an attempt. The runner waits and tries again. When several agents share the tasks, a long limit gives the task to [another agent](#when-an-agent-reaches-its-limit).
@@ -97,6 +98,37 @@ A verdict from an older version doesn't name the kind and counts as made for a p
   - from the second attempt on, for example after a failed check.
   - from the first attempt on for a task that follows another task in the same thread, such as a fix after a review or an update to `main`.
   - from the first attempt on when `escalatePattern` matches the subject or body of the current message or of any earlier task in the thread. Only messages that may give instructions count. Results, and anything from an agent that may not hand out tasks, never choose the model.
+
+### What a check has to print
+
+A command can end well although it tested nothing: every test was skipped, no test was found, or a script stopped early with exit 0. So an entry of `checks` is either a command or an object:
+
+```json
+"checks": [
+  "npm run lint",
+  { "run": "node --test", "expect": "^(?:ℹ|#) pass (\\d+)$", "atLeast": 200 }
+]
+```
+
+- `run` is the command.
+- `expect` is a pattern (a JavaScript regular expression) that has to stand in the output, which is standard output and standard error without colour codes. `^` and `$` stand for the ends of a line, and case matters. In JSON every `\` is written twice.
+- `atLeast` is optional and needs `expect`: the first group of the pattern has to hold a number of at least this value. When the pattern matches more than once, the last match counts, because a summary stands at the end.
+
+Without `expect` only the exit code counts. With it, a command that ends with exit 0 and doesn't fit has failed like any other check, and the builder is told why, for example that the pattern found 0 and at least 200 were expected. A pattern that searches longer than 10 seconds is given up, and the check has failed too. A pattern that can't work stops the start.
+
+Examples that count the tests that passed, so that skipped ones don't help:
+
+- **Node's test runner:** `{ "run": "node --test", "expect": "^(?:ℹ|#) pass (\\d+)$", "atLeast": 200 }`
+- **pytest:** `{ "run": "pytest", "expect": "\\b(\\d+) passed\\b", "atLeast": 200 }`
+- **Go** prints no total, and a package in which every test was skipped still says `ok`. So let the command count, with a log outside the folder of the task:
+
+  ```json
+  {
+    "run": "log=$(mktemp); go test -v ./... >\"$log\" 2>&1; status=$?; cat \"$log\"; echo \"passed: $(grep -c -e '--- PASS:' \"$log\")\"; rm \"$log\"; exit $status",
+    "expect": "^passed: (\\d+)$",
+    "atLeast": 200
+  }
+  ```
 
 ### Sign-off
 
