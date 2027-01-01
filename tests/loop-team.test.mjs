@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { choose, writersOf } from '../scripts/lib/team.mjs';
+import { killLeftovers } from './leftovers.mjs';
 
 const scripts = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts');
 const HOUR = 3600;
@@ -38,10 +39,15 @@ function setup(t, plans = {}, { builders = ['app', 'second'], reviewers = ['rev'
   const dir = mkdtempSync(join(tmpdir(), 'loop-team-'));
   const services = [];
   t.after(async () => {
+    // SIGTERM first, so that a program can end what it started itself.
     for (const child of services) {
       const gone = new Promise((over) => child.once('close', over));
-      if (child.kill('SIGKILL')) await gone;
+      if (!child.kill('SIGTERM')) continue;
+      const force = setTimeout(() => child.kill('SIGKILL'), 5000);
+      await gone;
+      clearTimeout(force);
     }
+    killLeftovers(dir);
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
   const at = (...parts) => join(dir, ...parts);

@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { hangingGit } from './hanging-git.mjs';
+import { killLeftovers } from './leftovers.mjs';
 
 const scripts = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts');
 const id = ['-c', 'user.name=test', '-c', 'user.email=test@example.com'];
@@ -56,6 +57,7 @@ function setup(t, plan, extra = {}) {
   t.after(() => {
     const left = existsSync(join(dir, 'pids.json')) ? pidsOf({ dir }) : [];
     for (const pid of [...started, ...left, ...lateOf({ dir }), ...calls().map((call) => call.pid)].filter(alive)) process.kill(pid, 'SIGKILL');
+    killLeftovers(dir);
     rmSync(dir, { recursive: true, force: true });
   });
   const git = (cwd, ...args) => execFileSync('git', [...id, ...args], { cwd, encoding: 'utf8' }).trim();

@@ -431,6 +431,8 @@ A program that hands out tasks sends them to the first builder, but `built`, `un
 
 Create a file named `STOP` in the mailbox. Running tasks finish, new ones don't start.
 
+When a check or another program that was started here ends, what it left running in its process group gets SIGTERM, and SIGKILL 2 seconds later, or after `stopSeconds` if that is shorter. `loop-gate` does the same with `test` and `build`. A program that has moved to a process group of its own, such as a daemon, stays.
+
 To stop `loop-run`, `loop-review` or `loop-publish` without waiting for the work in progress, press Ctrl+C or send it SIGTERM. It asks a running Claude or git fetch or push, and the programs these started, to end. What is left when they have ended, or after `stopSeconds` (10), it ends by force. Then it leaves.
 
 - It deletes no folder. The next start of `loop-run` goes on with the files that are there, and the stop counts as an attempt. `loop-review` starts the review again.
