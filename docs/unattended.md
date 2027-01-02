@@ -370,6 +370,14 @@ Unless the task asks to [keep its commits](#keep-the-commits), what it pushes is
 
 When the files in `.github/workflows` on `main` are no longer those the branch starts from, nothing is pushed, and the builder is asked to bring the branch up to date. GitHub would refuse the push, because the token has no right to change workflows.
 
+### Let one thread change a protected path
+
+A file in `openDir` that is named after a thread lets that thread change `openPaths`, even where `protectedPaths` covers them. Your own program writes it, for example after a person said yes to the task. `openDir` is `opened` next to the settings, `openPaths` is `[".github/workflows"]`, and an empty `openDir` switches this off. Everything else stays protected, and the change is reviewed like any other.
+
+The folder and the file have to belong to root or to the owner of the settings file, and nobody else may be able to write them. Otherwise they open nothing. No builder may be able to write there.
+
+To push such a change, the publisher's token needs the right to change workflows. That right covers every thread, so this check is what keeps the others out.
+
 It merges a pull request itself, once every required check succeeded, no workflow failed and GitHub's own rules allow it. Commits it didn't push are never merged. When the base branch of the pull request was changed on GitHub (the events `base_ref_changed` and `automatic_base_change_succeeded`), the change goes back to the builder once and needs a new review. What you leave to a person it never merges either, see [below](#leave-the-merge-to-a-person).
 
 Which checks are required comes from the rules of the branch on GitHub. `requiredChecks` adds more by name, for example `["test", "Analyze (javascript-typescript)"]`. Name every check there that GitHub doesn't require itself, because one that hasn't started yet can't be noticed otherwise. A required check that is missing, still running, skipped, cancelled or neutral holds the merge back. So does a branch without any required check, and rules that can't be read.

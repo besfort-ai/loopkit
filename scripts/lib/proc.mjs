@@ -1,7 +1,7 @@
 // Processes, git and the mailbox, shared by the loop scripts.
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -27,6 +27,8 @@ export function loadConfig(path, { defaults, required, paths }) {
   const missing = required.filter((key) => !config[key]);
   if (missing.length) throw new Error(`${path} lacks ${missing.join(', ')}`);
   for (const key of paths) if (config[key]) config[key] = resolve(dirname(path), config[key]);
+  // Whom forThread believes besides root. Set here, so that the file itself can't name someone else.
+  config.settingsOwner = statSync(path).uid;
   return config;
 }
 
