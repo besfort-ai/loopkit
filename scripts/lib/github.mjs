@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 const API = 'https://api.github.com';
 const PER_PAGE = 100;
 const MAX_PAGES = 50;
+const MAX_LOG = 4 * 1024 * 1024;
 
 export function github(config, tokenFile = config.tokenFile) {
   // Read each time, so a renewed token works without a restart.
@@ -46,6 +47,35 @@ export function github(config, tokenFile = config.tokenFile) {
         return all;
       }
       throw new Error(`GitHub GET ${path}: more than ${MAX_PAGES} pages`);
+    },
+    // The log of one job. GitHub answers with a short-lived address elsewhere, which gets no token. Of a long log
+    // only the end is kept, from the first whole line on, so that no line is read half.
+    async jobLog(id) {
+      const path = `/actions/jobs/${id}/logs`;
+      const signal = AbortSignal.timeout(60_000);
+      const address = `${config.api ?? API}/repos/${config.slug}${path}`;
+      let res = await fetch(address, { redirect: 'manual', headers: { authorization: `Bearer ${token()}`, 'user-agent': 'loopkit' }, signal });
+      const elsewhere = res.status >= 300 && res.status < 400 && res.headers.get('location');
+      if (elsewhere) res = await fetch(new URL(elsewhere, address), { headers: { 'user-agent': 'loopkit' }, signal });
+      if (!res.ok) throw Object.assign(new Error(`GitHub GET ${path}: ${res.status}`), { status: res.status });
+      let chunks = [];
+      let size = 0;
+      let cut = false;
+      for await (const chunk of res.body ?? []) {
+        chunks.push(chunk);
+        size += chunk.length;
+        if (size <= 2 * MAX_LOG) continue;
+        chunks = [Buffer.concat(chunks).subarray(-MAX_LOG)];
+        size = MAX_LOG;
+        cut = true;
+      }
+      let data = Buffer.concat(chunks);
+      if (cut || data.length > MAX_LOG) {
+        data = data.subarray(-MAX_LOG);
+        data = data.subarray(data.indexOf(10) < 0 ? data.length : data.indexOf(10) + 1);
+        cut = true;
+      }
+      return { text: data.toString('utf8'), cut };
     },
     // Through the environment, because arguments are visible to every user of the machine.
     gitEnv() {
