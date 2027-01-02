@@ -4,11 +4,12 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import test from 'node:test';
 import { fakePng } from './fake-png.mjs';
 import { hangingGit } from './hanging-git.mjs';
 import { killLeftovers } from './leftovers.mjs';
+import { testsInParts } from './parts.mjs';
 
+const test = testsInParts(import.meta.url, 3);
 const scripts = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts');
 const id = ['-c', 'user.name=test', '-c', 'user.email=test@example.com'];
 
@@ -751,6 +752,9 @@ test('the builder is asked for a public text and for work notes apart from it', 
   assert.match(call.prompt, /publicText/);
   assert.match(call.prompt, /workNotes/);
   assert.match(call.prompt, /forPerson[^\n]*wish/);
+  assert.match(call.prompt, /Go ahead on your own with routine work[^\n]*documentation and hygiene/);
+  assert.match(call.prompt, /A person is asked only for a legal or money decision, a question that nobody else can answer, a secret, account, DNS record or permission outside the repository, or a change to a file you may not change\./);
+  assert.match(call.prompt, /forPerson is for exactly these[^\n]*check after the merge[^\n]*doesn't belong there/);
   assert.match(call.prompt, /forPerson[^\n]*4000 characters/);
   assert.match(schema.properties.forPerson.description, /4000 characters/);
 });
@@ -2384,4 +2388,83 @@ test('generatedPaths that can not be meant stop the start with a clear message',
     assert.equal(res.status, 1);
     assert.match(res.stderr, /generatedPaths in .* has to be a list of names/);
   }
+});
+
+const wrong = { write: { 'other.txt': 'x\n' }, out: done() };
+
+test('a task that keeps failing the same way is parked before its last attempt', (t) => {
+  const s = setup(t, [wrong, wrong, wrong, wrong, wrong], { maxAttempts: 5, maxTaskUsd: 20 });
+  s.send();
+  s.run();
+  assert.equal(s.calls().length, 3);
+  assert.match(s.reports()[0].subject, /^Parked as stuck/);
+});
+
+test('a new file that grows with each attempt is progress, also when no attempt gives an answer', (t) => {
+  const cut = (text) => ({ write: { 'draft.txt': text }, out: { is_error: true, result: `cut off after ${text.length} characters` } });
+  const grows = setup(t, [cut('a\n'), cut('a\nb\n'), cut('a\nb\nc\n'), { write: { 'new.txt': 'hi\n' }, out: done() }], { maxAttempts: 5, maxTaskUsd: 20 });
+  grows.send();
+  grows.run();
+  assert.equal(grows.calls().length, 4);
+  assert.equal(grows.reports()[0].outcome, 'built');
+
+  const fails = (reason) => ({ write: { 'draft.txt': 'a\n' }, out: { is_error: true, result: reason } });
+  const stays = setup(t, [fails('one'), fails('two'), fails('three'), fails('four')], { maxAttempts: 5, maxTaskUsd: 20 });
+  stays.send();
+  stays.run();
+  assert.equal(stays.calls().length, 3);
+  assert.match(stays.reports()[0].body, /the same files/);
+});
+
+test('after several failed tasks the runner takes no new one until the cooldown is over', (t) => {
+  const s = setup(t, [wrong, wrong, { write: { 'new.txt': 'hi\n' }, out: done() }], { maxAttempts: 1, breakerFailures: 2, breakerMinutes: 60 });
+  for (let i = 0; i < 3; i++) s.send();
+  for (let i = 0; i < 3; i++) s.run();
+  assert.equal(s.calls().length, 2);
+  assert.equal(shown(s).state, 'waiting');
+  assert.match(shown(s).note, /failed tasks/);
+  const path = join(s.dir, 'repo', '.git', 'loopkit-breaker-relay.json');
+  writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), openedAt: Date.now() - 61 * 60_000 }));
+  s.run();
+  assert.equal(s.calls().length, 3);
+  assert.equal(s.relay().done, 1);
+});
+
+test('breakerFailures 0 lets a runner go on that already waits after failed tasks', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: done() }], { breakerFailures: 0, breakerMinutes: 60 });
+  writeFileSync(join(s.dir, 'repo', '.git', 'loopkit-breaker-relay.json'), JSON.stringify({ openedAt: Date.now() }));
+  s.send();
+  s.run();
+  assert.equal(s.relay().done, 1);
+});
+
+test('a task that has begun goes on while the breaker is open', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: done() }], { breakerFailures: 2, breakerMinutes: 60 });
+  const { id: task } = s.send();
+  s.mail(['claim', task, '--as', 'relay']);
+  writeFileSync(join(s.dir, 'repo', '.git', 'loopkit-breaker-relay.json'), JSON.stringify({ openedAt: Date.now() }));
+  const res = s.run();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.calls().length, 1);
+  assert.equal(s.relay().done, 1);
+});
+
+test('breakerFailures and breakerMinutes that are no whole numbers of 0 or more stop the start', (t) => {
+  for (const key of ['breakerFailures', 'breakerMinutes']) {
+    for (const value of [-1, 1.5, '3', null]) {
+      const s = setup(t, [], { [key]: value });
+      s.send();
+      const res = s.run();
+      assert.equal(res.status, 1, `${key} ${value}`);
+      assert.match(res.stderr, new RegExp(`${key} must be a whole number of 0 or more`));
+    }
+  }
+});
+
+test('a question that runs out of attempts does not count as a failed task', (t) => {
+  const s = setup(t, [{}, {}, { write: { 'new.txt': 'hi\n' }, out: done() }], { maxAttempts: 1, breakerFailures: 2, breakerMinutes: 60 });
+  for (const type of ['question', 'question', 'task']) s.send(type);
+  for (let i = 0; i < 3; i++) s.run();
+  assert.equal(s.calls().length, 3);
+  assert.equal(s.relay().done, 1);
 });

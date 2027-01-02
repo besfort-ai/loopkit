@@ -124,6 +124,47 @@ export function mainChanged(config, files, known) {
 // it could bring back what a person has taken out since.
 export const isOutdated = (config, sha, { start, main }) => mainChanged(config, changedFiles(config, start, sha), [main]);
 
+// The added and removed lines of a difference by file, without where they are.
+const changes = (config, from, to) => mustGit(config.repo, [...DIFF, '--unified=0', '--no-renames', from, to, '--']).split('\n').filter((line) => !/^(@@|index )/.test(line)).join('\n');
+
+// The added ("+") or removed ("-") lines of a difference. The lines that name a file begin with these signs too, so
+// only what follows the first "@@" of each file counts.
+function signedLines(diff, sign) {
+  const found = new Set();
+  let inFile = false;
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('diff --git ')) inFile = false;
+    else if (line.startsWith('@@')) inFile = true;
+    else if (inFile && line[0] === sign) found.add(line.slice(1).trim());
+  }
+  found.delete('');
+  return found;
+}
+
+// Whether a commit on main since the review took out a line that the change puts in, or put back one that it takes
+// out. A merge would silently undo that, for example when a change was reverted there.
+function undoneOnMain(config, { start, main }, sha) {
+  const own = mustGit(config.repo, [...DIFF, '--unified=0', '--no-renames', start, sha, '--']);
+  const since = mustGit(config.repo, ['--literal-pathspecs', 'log', '--first-parent', '--diff-merges=first-parent', '--format=', '--patch', ...DIFF.slice(1), '--unified=0', '--no-renames', `${main}..${baseRef(config)}`, '--', ...changedFiles(config, start, sha)]);
+  return [['+', '-'], ['-', '+']].some(([ours, theirs]) => {
+    const wanted = signedLines(own, ours);
+    return [...signedLines(since, theirs)].some((line) => wanted.has(line));
+  });
+}
+
+// Merges main into a reviewed commit, on this machine only. Returns the merge and the commit of main it holds, or
+// null when the builder has to look: at a conflict, or when the change would not stay line for line the one that
+// was reviewed.
+export function updatedCommit(config, review, sha) {
+  const tip = mustGit(config.repo, ['rev-parse', '--verify', baseRef(config)]);
+  const merged = git(config.repo, ['merge-tree', '--write-tree', tip, sha]);
+  if (!merged.ok || meetingPoint(config, sha) !== review.start || undoneOnMain(config, review, sha)) return null;
+  if (changes(config, review.start, sha) !== changes(config, tip, merged.out)) return null;
+  const at = mustGit(config.repo, ['log', '-1', '--format=%cI', tip]);
+  const commit = mustGit(config.repo, ['-c', 'user.useConfigOnly=true', 'commit-tree', merged.out, '-p', tip, '-p', sha, '-m', `Merge ${config.base}`], { GIT_AUTHOR_DATE: at, GIT_COMMITTER_DATE: at });
+  return { sha: commit, start: tip };
+}
+
 // Some file systems treat other spellings of a name as the same file.
 const plain = (path) => `/${path.replace(/\/$/, '')}/`.normalize('NFKC').toLowerCase();
 export const isProtected =(config, file) => config.protectedPaths.some((name) => plain(file).includes(plain(name)));

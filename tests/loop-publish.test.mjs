@@ -7,11 +7,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import test from 'node:test';
 import { fakePng, pngChunk } from './fake-png.mjs';
 import { hangingGit } from './hanging-git.mjs';
 import { killLeftovers } from './leftovers.mjs';
+import { testsInParts } from './parts.mjs';
 
+const test = testsInParts(import.meta.url, 4);
 const scripts = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts');
 const LINE = 'Merge: commit';
 const TEST = 'one\ntwo\nthree\nfour\nok\n';
@@ -1891,6 +1892,14 @@ for (const [name, forPerson] of [['an old note', undefined], ['an empty text', '
   });
 }
 
+test('the reviewer is told what belongs to a person, and that routine work does not', async (t) => {
+  const s = await setup(t);
+  s.handOver({ 'app.txt': 'two\n' }, { forPerson: '' });
+  const prompt = await reviewPrompt(s);
+  assert.match(prompt, /for-person[^\n]*a legal or money decision, a question that nobody else can answer, a secret, account, DNS record or permission outside the repository, or a patch for a file the builder may not change\./);
+  assert.match(prompt, /does not belong there, such as routine work the builder could decide or do, a check after the merge/);
+});
+
 test('the reviewer is told when a note is from before the field for a person', async (t) => {
   const s = await setup(t);
   const promptFor = async (forPerson) => {
@@ -3243,4 +3252,231 @@ test('generatedPaths: a commit counted one by one leaves out its generated lines
   const res = await s.good({ 'release.txt': '1.0\n' });
   assert.equal(res.status, 0, res.stderr);
   assert.equal(s.hub.pulls.length, 1);
+});
+
+// A file that the change and main can both edit in different places.
+const LINES = 'a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n';
+
+async function sharedFile(t, { lines = LINES, changed = lines.replace('b\n', 'B\n'), extra, body, texts } = {}) {
+  const s = await setup(t, extra, body);
+  pushMain(s, 'list.txt', lines);
+  s.git('build', 'fetch', '-q', 'origin');
+  s.handOver({ 'list.txt': changed }, texts);
+  s.claude(yes);
+  await s.review();
+  return s;
+}
+
+test('a change that main edited elsewhere in the same file is brought up to date without the builder', async (t) => {
+  const s = await sharedFile(t);
+  pushMain(s, 'list.txt', LINES.replace('i\n', 'I\n'));
+  const res = await s.publish();
+  assert.equal(res.status, 0, res.stderr);
+  assert.deepEqual(s.fixes(), []);
+  assert.equal(s.hub.pulls.length, 1);
+  assert.equal(s.git('origin', 'show', `${s.branch}:list.txt`), LINES.replace('b\n', 'B\n').replace('i\n', 'I\n').trim());
+  assert.equal(s.git('origin', 'log', '-1', '--format=%P', s.branch), s.hub.head('main'));
+});
+
+test('an open pull request that fell behind is updated, checked again and merged', async (t) => {
+  for (const state of ['clean', 'behind']) {
+    const s = await sharedFile(t);
+    await s.publish();
+    const first = s.hub.head(s.branch);
+    pushMain(s, state === 'clean' ? 'list.txt' : 'other.txt', LINES.replace('i\n', 'I\n'));
+    s.hub.finish(s.branch, 'success', state);
+    const res = await s.publish();
+    assert.equal(res.status, 0, res.stderr);
+    const updated = s.hub.head(s.branch);
+    assert.notEqual(updated, first);
+    assert.equal(s.git('origin', 'log', '-1', '--format=%P', s.branch), `${first} ${s.hub.head('main')}`);
+    await s.publish();
+    assert.equal(s.hub.merges.length, 0, 'the new commit has not been checked yet');
+    s.hub.finish(s.branch, 'success');
+    await s.publish();
+    assert.deepEqual(s.hub.merges.map((m) => m.sha), [updated]);
+    assert.deepEqual(s.fixes(), []);
+  }
+});
+
+test('a change that conflicts with main still goes back to the builder', async (t) => {
+  const s = await sharedFile(t);
+  pushMain(s, 'list.txt', LINES.replace('b\n', 'other\n'));
+  await s.publish();
+  assert.equal(s.hub.pulls.length, 0);
+  assert.match(s.fixes()[0].body, /main moved on/);
+});
+
+test('a line that main took out or put back since the review goes to the builder, whatever it begins with', async (t) => {
+  const end = (line) => `${LINES}${line}\n`;
+  const top = (line, rest = LINES) => rest.replace('b\n', `b\n${line}\n`);
+  for (const line of ['plain', '-- a comment', '---', '++i;', '+++']) {
+    const added = await sharedFile(t, { lines: end(line), changed: top(line, end(line)) });
+    pushMain(added, 'list.txt', LINES);
+    await added.publish();
+    assert.equal(added.hub.pulls.length, 0, `main took out ${line}`);
+    assert.match(added.fixes()[0].body, /main moved on/);
+
+    const removed = await sharedFile(t, { lines: top(line), changed: LINES });
+    pushMain(removed, 'list.txt', top(line, end(line)));
+    await removed.publish();
+    assert.equal(removed.hub.pulls.length, 0, `main put in ${line}`);
+    assert.match(removed.fixes()[0].body, /main moved on/);
+  }
+});
+
+// Main edits other lines of the same file, so nothing but the kind of change keeps it from being updated.
+for (const [name, options] of [
+  ['a change to the user interface', { extra: { uiPaths: ['list.txt'] }, texts: { proof: { shots: SHOTS } } }],
+  ['a change whose commits are kept', { body: KEEP }],
+]) {
+  test(`${name} that fell behind before its first push goes to the builder, also without a conflict`, async (t) => {
+    const s = await sharedFile(t, options);
+    s.hub.repo = { ...ALLOWED };
+    pushMain(s, 'list.txt', LINES.replace('i\n', 'I\n'));
+    for (let round = 0; round < 2; round++) {
+      const res = await s.publish();
+      assert.equal(res.status, 0, res.stderr);
+    }
+    assert.equal(s.git('origin', 'branch', '--list', 'task/*'), '');
+    assert.equal(s.hub.pulls.length, 0);
+    assert.equal(s.fixes().length, 1);
+    assert.match(s.fixes()[0].body, /main moved on/);
+  });
+
+  test(`${name} that fell behind with an open pull request goes to the builder, also without a conflict`, async (t) => {
+    for (const state of ['clean', 'behind']) {
+      const s = await sharedFile(t, options);
+      s.hub.repo = { ...ALLOWED };
+      await s.publish();
+      assert.equal(s.hub.pulls.length, 1);
+      const first = s.hub.head(s.branch);
+      pushMain(s, state === 'clean' ? 'list.txt' : 'other.txt', LINES.replace('i\n', 'I\n'));
+      s.hub.finish(s.branch, 'success', state);
+      for (let round = 0; round < 2; round++) {
+        const res = await s.publish();
+        assert.equal(res.status, 0, res.stderr);
+      }
+      assert.equal(s.hub.head(s.branch), first, 'no new commit on the branch');
+      assert.equal(s.hub.merges.length, 0);
+      assert.equal(s.fixes().length, 1);
+      assert.match(s.fixes()[0].body, /main moved on/);
+    }
+  });
+}
+
+test('a change that fell behind before its first push goes to the builder when the workflows on main changed too', async (t) => {
+  const s = await sharedFile(t);
+  pushMain(s, 'list.txt', LINES.replace('i\n', 'I\n'));
+  mkdirSync(s.at('build', '.github', 'workflows'), { recursive: true });
+  pushMain(s, '.github/workflows/ci.yml', 'on: push\n');
+  const res = await s.publish();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.hub.pulls.length, 0);
+  assert.match(s.fixes()[0].body, /main moved on/);
+});
+
+// An open pull request with green checks, whose file main has changed since. "first" is its commit.
+async function fellBehind(t, text = LINES.replace('i\n', 'I\n')) {
+  const s = await sharedFile(t);
+  writeFileSync(s.at('rev.token'), 'revtok\n');
+  setPublish(s, { reviewerTokenFile: s.at('rev.token') });
+  await s.publish();
+  const first = s.hub.head(s.branch);
+  pushMain(s, 'list.txt', text);
+  s.hub.finish(s.branch, 'success');
+  return { ...s, first };
+}
+
+test('an updated pull request is approved once again under the second token', async (t) => {
+  const s = await fellBehind(t);
+  await s.publish();
+  const updated = s.hub.head(s.branch);
+  assert.notEqual(updated, s.first);
+  await times(2, s.publish);
+  s.hub.finish(s.branch, 'success');
+  await times(2, s.publish);
+  assert.deepEqual(s.hub.merges.map((m) => m.sha), [updated]);
+  assert.deepEqual(s.hub.reviews.map((review) => review.commit_id), [s.first, updated]);
+  const { number, auth, event, body } = s.hub.reviews[1];
+  assert.deepEqual([number, auth, event], [1, 'Bearer revtok', 'APPROVE']);
+  assert.equal(body, 'Approved by automated review. The base branch was then merged in without conflicts, and the change is the reviewed one.');
+});
+
+test('a pull request that goes back to the builder is not approved again', async (t) => {
+  const s = await fellBehind(t, LINES.replace('b\n', 'other\n'));
+  await times(3, s.publish);
+  assert.equal(s.fixes().length, 1);
+  assert.equal(s.hub.head(s.branch), s.first);
+  assert.deepEqual(s.hub.reviews.map((review) => review.commit_id), [s.first]);
+});
+
+// A git whose push arrives and still ends with an error.
+function cutPush(s) {
+  const real = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  mkdirSync(s.at('bin'));
+  writeFileSync(s.at('bin', 'git'), `#!/bin/sh\ncase " $* " in *" push "*) ${real} "$@"; echo 'connection lost' >&2; exit 1;; esac\nexec ${real} "$@"\n`);
+  chmodSync(s.at('bin', 'git'), 0o755);
+  return `${s.at('bin')}:${process.env.PATH}`;
+}
+
+test('after an update whose push arrived with an error a later version can still be pushed', async (t) => {
+  const s = await fellBehind(t);
+  assert.equal((await s.publish(cutPush(s))).status, 1);
+  const updated = s.hub.head(s.branch);
+  assert.notEqual(updated, s.first, 'the push arrived');
+  await s.publish();
+  assert.deepEqual(s.hub.reviews.map((review) => review.commit_id), [s.first, updated]);
+  s.hub.finish(s.branch, 'failure');
+  await s.publish();
+  s.git('build', 'checkout', '-q', s.branch);
+  s.git('build', 'merge', '-q', '--no-edit', 'origin/main');
+  const res = await s.good({ 'app.txt': 'fixed\n' }, { note: s.fixes()[0].id });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.git('origin', 'show', `${s.branch}:app.txt`), 'fixed');
+  assert.equal(s.git('origin', 'log', '-1', '--format=%P', s.branch), updated);
+});
+
+test('an update is made on top of an earlier one whose push arrived with an error, also while GitHub shows the old commit', async (t) => {
+  const s = await fellBehind(t);
+  assert.equal((await s.publish(cutPush(s))).status, 1);
+  const updated = s.hub.head(s.branch);
+  s.hub.shown = s.first;
+  pushMain(s, 'list.txt', LINES.replace('i\n', 'I\n').replace('j\n', 'J\n'));
+  s.hub.runs[0].head_sha = s.first;
+  const res = await s.publish();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.git('origin', 'log', '-1', '--format=%P', s.branch), `${updated} ${s.hub.head('main')}`);
+  s.hub.shown = undefined;
+  await s.publish();
+  s.hub.finish(s.branch, 'success');
+  await s.publish();
+  assert.deepEqual(s.hub.merges.map((m) => m.sha), [s.hub.head(s.branch)]);
+});
+
+test('a first version brought up to date, whose push arrived with an error, does not block the next push', async (t) => {
+  const s = await sharedFile(t);
+  pushMain(s, 'list.txt', LINES.replace('i\n', 'I\n'));
+  assert.equal((await s.publish(cutPush(s))).status, 1);
+  const arrived = s.hub.head(s.branch);
+  assert.equal(s.hub.pulls.length, 0);
+  pushMain(s, 'list.txt', LINES.replace('i\n', 'I\n').replace('j\n', 'J\n'));
+  const res = await s.publish();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.hub.pulls.length, 1);
+  assert.equal(s.git('origin', 'log', '-1', '--format=%P', s.branch), `${arrived} ${s.hub.head('main')}`);
+});
+
+test('a commit whose push did not arrive is not part of the next one', async (t) => {
+  const s = await sharedFile(t);
+  const hook = s.at('origin', 'hooks', 'pre-receive');
+  pushMain(s, 'list.txt', LINES.replace('i\n', 'I\n'));
+  writeFileSync(hook, '#!/bin/sh\nexit 1\n');
+  chmodSync(hook, 0o755);
+  assert.equal((await s.publish()).status, 1);
+  rmSync(hook);
+  pushMain(s, 'list.txt', LINES.replace('i\n', 'I\n').replace('j\n', 'J\n'));
+  const res = await s.publish();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.git('origin', 'log', '-1', '--format=%P', s.branch), s.hub.head('main'));
 });

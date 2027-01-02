@@ -95,7 +95,7 @@ function buildPrompt(config, note, diff, isPrivate, commits, { byHand, unshown }
     `${isPrivate ? 'The title and the public text go into the commit and the pull request.' : 'The title and the public text are what becomes public with the change.'} The work notes stay private and are never published. Don't refuse for what the work notes say about the work itself. Use them to find what the public text should have said, and don't quote them in your answer.`,
     note.forPerson === undefined
       ? `This change was handed over by an older version that has no field for what a person still has to do. That it is missing, or that the work notes name such a thing, is no reason to refuse.`
-      : `for-person is private too. It says what a person still has to do before the task is finished, such as a patch for a file the builder may not change, a setting, a key or a trial that needs another machine. It is a blocking finding when something of that kind is missing there, or when something there does not belong there, such as a wish or an idea. Don't quote it either.`,
+      : `for-person is private too. It says what a person still has to do before the task is finished: a legal or money decision, a question that nobody else can answer, a secret, account, DNS record or permission outside the repository, or a patch for a file the builder may not change. It is a blocking finding when something of that kind is missing there, or when something there does not belong there, such as routine work the builder could decide or do, a check after the merge, a wish or an idea. Don't quote it either.`,
     note.keepCommits
       ? `The commits of this change are published as they are, also those that somebody else made. So read every commit between the tags "commit", with its author, its text and its own difference, and not only the difference at the end. Each rule above holds for each commit and its text too, also for something that a later commit takes out again. That a commit has another author is no reason to refuse.`
       : '',
@@ -248,7 +248,8 @@ async function review(config, day, note, bundle, isPrivate, turn, took) {
         return join(basename(folder), name);
       });
     }
-    const result = await whileRunning(() => askClaude(config, {
+    // The card says which review runs, so that the publisher leaves this one here.
+    const result = await whileRunning(() => (config.reviewing = note.id, config.show(), askClaude(config, {
       cwd: tree,
       prompt: buildPrompt(config, note, diff, isPrivate, commits, merges, shots),
       budget: granted,
@@ -263,7 +264,7 @@ async function review(config, day, note, bundle, isPrivate, turn, took) {
       effort,
       // Read only, and without the instructions and settings of the branch under review.
       args: ['--restricted', '--safe-mode', '--permission-mode', 'dontAsk', '--tools', 'Read,Grep,Glob'],
-    }));
+    })));
     if (result.kind === 'unavailable') return null;
     // Cut off by the limit for the day, which says nothing about the change. So there is no verdict yet.
     if (result.kind === 'over-budget' && granted < config.maxReviewUsd) {
@@ -279,6 +280,8 @@ async function review(config, day, note, bundle, isPrivate, turn, took) {
     // The publisher sends out this commit only, and makes sure that GitHub merges from the same point.
     return { approve, sha, start, main, everyCommit: note.keepCommits, text: leak ? 'The review text is held back because it quotes something private.' : text };
   } finally {
+    // Also after an error, or the publisher would take this review for running and leave it here.
+    config.reviewing = null;
     git(config.repo, ['worktree', 'remove', '--force', tree]);
   }
 }
@@ -371,11 +374,12 @@ async function main() {
   const show = () => {
     if (!config.team?.agent) return;
     try {
-      writeCard(config.verdicts, config.team.agent, { waits: day.check()?.reason });
+      writeCard(config.verdicts, config.team.agent, { waits: day.check()?.reason, reviewing: config.reviewing ?? null });
     } catch (err) {
       console.error(`loop-review: the sign of life for the publisher can't be written: ${err.message}`);
     }
   };
+  config.show = show;
   setInterval(show, Math.min(config.pollSeconds, 55) * 1000).unref();
   for (;;) {
     day.blocked = null;
