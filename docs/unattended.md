@@ -389,7 +389,7 @@ When the files in `.github/workflows` on `main` are no longer those the branch s
 
 ### Let one thread change a protected path
 
-A file in `openDir` that is named after a thread lets that thread change `openPaths`, even where `protectedPaths` covers them. Your own program writes it, for example after a person said yes to the task. `openDir` is `opened` next to the settings, `openPaths` is `[".github/workflows"]`, and an empty `openDir` switches this off. Everything else stays protected, and the change is reviewed like any other.
+A file in `openDir` that is named after a thread lets that thread change `openPaths`, even where `protectedPaths` covers them. Your own program writes it, for example after a person said yes to the task. Its first line holds the number of the user (the uid) whose builder does the task, and each further line one of `openPaths`; with no further line all of them open. The publisher opens the paths only when the note and the bundle belong to that user and nobody else may write them. `openDir` is `opened` next to the settings, `openPaths` is `[".github/workflows", "decisions", "memory", "plan", "legal"]`, and an empty `openDir` switches this off. Everything else stays protected, and the change is reviewed like any other.
 
 The folder and the file have to belong to root or to the owner of the settings file, and nobody else may be able to write them. Otherwise they open nothing. No builder may be able to write there.
 

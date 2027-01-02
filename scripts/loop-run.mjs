@@ -7,7 +7,7 @@
 // checks, so "tests pass" is never a claim of the model. Finished work leaves as a git bundle in the
 // outbox. The runner holds no key that can push: publishing belongs to another program under
 // another OS user, so nothing the model does here can reach that key.
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs, stripVTControlCharacters } from 'node:util';
 import { randomUUID } from 'node:crypto';
@@ -328,6 +328,8 @@ function handOver(config, msg, tree, result, keepCommits, passedChecks = []) {
   mkdirSync(config.outbox, { recursive: true });
   const bundle = join(config.outbox, `${msg.id}.bundle`);
   mustGit(tree.path, ['bundle', 'create', '--quiet', `${bundle}.tmp`, range]);
+  // Whoever reads the outbox may take the owner of a file as its writer, so nobody else may change it.
+  chmodSync(`${bundle}.tmp`, statSync(`${bundle}.tmp`).mode & ~0o022);
   renameSync(`${bundle}.tmp`, bundle);
   for (const { name, data } of tree.proof?.shots ?? []) writeFileSync(join(config.outbox, `${msg.id}.${name}`), data);
   // The publisher looks for the .json, so it is written last.
