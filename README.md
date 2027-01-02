@@ -79,6 +79,10 @@ When the repository asks for a sign-off on every commit, set `"signoff": true` i
 
 These scripts need Node.js 26 and git 2.38, or newer. Read [docs/unattended.md](docs/unattended.md) first. It also says what this does not protect you from. To run the loop on a machine that nobody looks after, see [Without a person](docs/without-a-person.md).
 
+## Approval inbox
+
+`loop-inbox.mjs` sorts what waits in the issues of a repository. What needs your decision arrives in Telegram as a card with **Approve**, **Reject** and **Comment** buttons. What waits for another issue or pull request becomes `ready` by itself when that one is closed. See [Approval inbox](docs/approval-inbox.md).
+
 ## Backlog format
 
 ```markdown
