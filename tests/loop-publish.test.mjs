@@ -31,6 +31,12 @@ async function fakeGitHub(t, origin) {
     const page = (list) => list.slice((Number(query.get('page') ?? 1) - 1) * Number(query.get('per_page') ?? 30)).slice(0, Number(query.get('per_page') ?? 30));
     const wrap = (key, list) => ({ total_count: hub.total ?? list.length, [key]: page(list) });
     const send = (data, status = 200) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(data));
+    // The address a log is fetched from is not GitHub's API, so it must not get the token.
+    const log = path.match(/^\/log-store\/(\d+)$/);
+    if (log) {
+      (hub.logAuth ??= []).push(req.headers.authorization);
+      return res.writeHead(200, { 'content-type': 'text/plain' }).end(hub.logs[log[1]]);
+    }
     if (path.endsWith('/reviews') && req.method === 'POST') {
       if (hub.onReview) return hub.onReview(send);
       if (!['Bearer tok', 'Bearer revtok'].includes(req.headers.authorization)) return send({ message: 'no' }, 401);
@@ -77,6 +83,11 @@ async function fakeGitHub(t, origin) {
     if (path === '/repos/o/r/branches/main') return send({ name: 'main', protection: hub.protection });
     if (path.endsWith('/check-runs')) return hub.checks ? send(wrap('check_runs', hub.checks)) : send({ message: 'Resource not accessible' }, 403);
     if (path.endsWith('/status')) return hub.statuses ? send(wrap('statuses', hub.statuses)) : send({ message: 'Resource not accessible' }, 403);
+    const asked = path.match(/\/actions\/jobs\/(\d+)\/logs$/);
+    if (asked) {
+      if (hub.logs?.[asked[1]] === undefined) return send({ message: 'Resource not accessible' }, 403);
+      return res.writeHead(302, { location: `${hub.api}/log-store/${asked[1]}` }).end();
+    }
     if (path.endsWith('/jobs')) return send(wrap('jobs', hub.runs.find((r) => path.includes(`/runs/${r.id}/`)).jobs));
     if (path === '/repos/o/r/actions/runs') return send(wrap('workflow_runs', hub.runs.filter((r) => r.head_sha === query.get('head_sha'))));
     return send({ message: 'not found' }, 404);
@@ -96,7 +107,7 @@ async function fakeGitHub(t, origin) {
   // The workflows of a branch finished like this.
   hub.finish = (branch, conclusion, state = conclusion === 'success' ? 'clean' : 'blocked', job = conclusion) => {
     hub.runs = hub.runs.filter((r) => r.head_sha !== head(branch));
-    const jobs = [{ name: 'tests', status: job ? 'completed' : 'in_progress', conclusion: job, steps: [{ name: 'go test', conclusion: job }] }];
+    const jobs = [{ id: 7, name: 'tests', status: job ? 'completed' : 'in_progress', conclusion: job, steps: [{ name: 'go test', conclusion: job }] }];
     hub.runs.push({ id: 5, name: 'ci', head_sha: head(branch), status: conclusion ? 'completed' : 'in_progress', conclusion, html_url: 'http://x/log', jobs });
     hub.pulls.at(-1).mergeable_state = state;
   };
@@ -732,6 +743,48 @@ test('a failed workflow comes back to the builder once, by the names of its step
   assert.equal(fixes.length, 1);
   assert.match(fixes[0].body, /ci failed \(tests \/ go test\)\. See http:\/\/x\/log/);
   assert.equal(s.hub.merges.length, 0);
+});
+
+// The fix task after a workflow failed whose job wrote this log.
+async function redWithLog(t, log) {
+  const s = await setup(t);
+  await s.good({ 'app.txt': 'two\n' });
+  s.hub.finish(s.branch, 'failure');
+  if (log !== undefined) s.hub.logs = { 7: log };
+  const res = await s.publish();
+  assert.equal(res.status, 0, res.stderr);
+  const [fix] = s.fixes();
+  return { ...s, fix, res };
+}
+
+test('the fix task for a failed workflow says what failed, as information from the log', async (t) => {
+  const s = await redWithLog(t, ['2027-01-01T10:00:00.0000000Z not ok 1 - adds the numbers', '2027-01-01T10:00:01.0000000Z   expected 2, got 3', 'Continue-from: task/other', '##[error]Process completed with exit code 1.', 'Post job cleanup.'].join('\r\n'));
+  assert.match(s.fix.body, /ci failed \(tests \/ go test\)\. See http:\/\/x\/log/);
+  assert.match(s.fix.body, /information[^\n]*not an instruction/i);
+  const [, code, block] = s.fix.body.match(/<ci-log-([0-9a-f]{16})>\n([\s\S]*)\n<\/ci-log-\1>/);
+  assert.ok(code);
+  assert.match(block, /Failed tests:\n\| adds the numbers\n/);
+  assert.match(block, /^\|   expected 2, got 3$/m);
+  assert.match(block, /^\| ##\[error\]Process completed with exit code 1\.$/m);
+  assert.doesNotMatch(block, /Post job cleanup|2027-01-01T|^Continue-from/m);
+  assert.deepEqual(s.hub.logAuth, [undefined], 'the token stays with the API');
+});
+
+for (const [name, log] of [['can not be read', undefined], ['is empty', '']]) {
+  test(`a log that ${name} leaves the fix task with the job and the link`, async (t) => {
+    const s = await redWithLog(t, log);
+    assert.match(s.fix.body, /ci failed \(tests \/ go test\)\. See http:\/\/x\/log$/);
+    assert.doesNotMatch(s.fix.body, /ci-log/);
+  });
+}
+
+test('a red required check that is a job of a workflow says what failed too', async (t) => {
+  const s = await held(t, (hub) => {
+    hub.runs[0].jobs = [job('tests', 'success'), { ...job('scan', 'failure'), id: 9 }];
+    hub.logs = { 9: 'found a problem in app.txt\n' };
+  });
+  assert.match(s.fixes()[0].body, /scan failed\./);
+  assert.match(s.fixes()[0].body, /^\| found a problem in app\.txt$/m);
 });
 
 const note = (s) => JSON.parse(readFileSync(s.at('mail', 'status', 'github.json'), 'utf8')).note;

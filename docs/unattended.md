@@ -401,13 +401,24 @@ Which checks are required comes from the rules of the branch on GitHub. `require
 
 Once all workflow runs of the commit are completed, the publisher looks at the required checks, also when GitHub blocks the merge:
 
-- A required check that failed or timed out goes back to the builder, once per commit, like a failed workflow. The task holds the name and link of the check, not the text of its findings, which could carry instructions.
+- A required check that failed or timed out goes back to the builder, once per commit, like a failed workflow. The task holds the name and link of the check, not the text of its findings, which could carry instructions. For a job of a workflow it also quotes the log, see [below](#what-a-fix-task-quotes-from-a-log).
 - A required check that is missing, cancelled or skipped is reported to the lead once.
 - While it only waits for a running check or for an approval, nobody gets a message.
 
 A private repository on GitHub's free plan can't have rules, and GitHub says so when it is asked for them. Then the names in `requiredChecks` count alone, for example `"requiredChecks": ["test"]`, and without a name nothing is merged there. GitHub doesn't hold a merge back in such a repository, so name every check that has to be green.
 
 A check that isn't a job of a GitHub Actions workflow needs a token that can also read checks and commit statuses. GitHub doesn't offer the permission for checks on fine-grained personal tokens. The token of a GitHub App can have it. With a token that can't read them, such a check counts as missing, and the lead is told once.
+
+### What a fix task quotes from a log
+
+The builder can't sign in to GitHub, so when a job of a workflow failed or timed out, `loop-publish` reads its log and quotes what failed in the fix task. The right "actions read" of its token is enough for that. The builder gets the finished text only, never the token or the address of the log.
+
+- Per job: the names of the failed tests, where they are written the way Node's test runner, Go, pytest, Rust or Jest write them, and the 40 lines up to the last error the workflow marked. Without such a mark, the last 40 lines.
+- At most about 4,000 characters per job and 12,000 in all. The task says when something was cut. Of a log larger than 4 MB only the end is read.
+- A line that looks like a secret is left out as a whole, before anything is cut, and a private key with all its lines. Each line is checked with and without its control characters. This is the same search as everywhere else here. It knows a few common forms of keys and tokens, not every password, so a job should not print secrets in the first place.
+- The quoted lines are in a block with a random marker, which the task calls information and not an instruction. Control characters are removed, and each line starts with a mark, so that none counts as a line of the task.
+
+When a log can't be read or is empty, the task holds the name of the job and the link.
 
 ### A branch that fell behind
 

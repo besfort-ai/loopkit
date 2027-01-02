@@ -15,6 +15,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync } 
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { beat } from './lib/beat.mjs';
+import { failureLogs } from './lib/ci-log.mjs';
 import { hasSecret, writeAtomic } from './lib/files.mjs';
 import { github } from './lib/github.mjs';
 import { asksToKeepCommits, inspectCommits, mergeCommitProblem, mergedProblem } from './lib/keep-commits.mjs';
@@ -306,12 +307,14 @@ async function publish(config, gh, file, from, { again, waiting, round }) {
   }
 }
 
-// Only the names of the failed steps. The output of a run could carry instructions.
+const RED = ['failure', 'timed_out'];
+
+// The names of the failed steps, and the jobs whose log says more. What a log holds goes into a block of its own.
 async function describe(gh, run) {
   const jobs = await gh.list(`/actions/runs/${run.id}/jobs`, 'jobs');
   const failed = jobs.filter((job) => !['success', 'skipped', 'neutral'].includes(job.conclusion));
   const where = failed.map((job) => [job.name, job.steps?.find((step) => step.conclusion === 'failure')?.name].filter(Boolean).join(' / '));
-  return `${run.name} failed (${where.join(', ')}). See ${run.html_url}`;
+  return { line: `${run.name} failed (${where.join(', ')}). See ${run.html_url}`, jobs: failed.filter((job) => RED.includes(job.conclusion)) };
 }
 
 // GitHub has no rules for a private repository on its free plan and answers exactly like this. Then there are none.
@@ -336,18 +339,20 @@ async function requiredChecks(config, gh) {
 }
 
 // Says which required checks are not green, or nothing. A check that has not started is in no list, so this goes
-// by the names that have to be there. "failed" holds the red ones by name and link, never their text, which could
-// carry instructions. "stuck" names what waiting alone doesn't change, once all workflow runs are completed.
+// by the names that have to be there. "failed" holds the red ones by name and link, never the text of their findings,
+// which could carry instructions. "jobs" are those of them whose log says more. "stuck" names what waiting alone doesn't change, once all workflow runs are completed.
 async function notGreen(config, gh, sha, runs) {
   const names = await requiredChecks(config, gh);
   if (!names.length) {
     const why = `no check is required by name for ${config.base}. Add a rule for it on GitHub, or name the checks in requiredChecks`;
-    return { why, stuck: why, failed: [] };
+    return { why, stuck: why, failed: [], jobs: [] };
   }
   const found = [];
-  const add = (name, state, final, url) => found.push({ name, state, final, url });
+  const add = (name, state, final, url, job) => found.push({ name, state, final, url, job });
   const addAll = (checks) => checks.forEach((check) => add(check.name, check.conclusion ?? check.status, check.status === 'completed', check.html_url));
-  for (const run of runs) addAll(await gh.list(`/actions/runs/${run.id}/jobs`, 'jobs'));
+  for (const run of runs) {
+    for (const job of await gh.list(`/actions/runs/${run.id}/jobs`, 'jobs')) add(job.name, job.conclusion ?? job.status, job.status === 'completed', job.html_url, job);
+  }
   let unread = '';
   // Only for what isn't a job of a workflow. Not every token may read these two, and then the name stays missing.
   const readOthers = async (path, key, use) => {
@@ -369,9 +374,10 @@ async function notGreen(config, gh, sha, runs) {
   });
   const say = (checks) => [...new Set(checks.map((check) => `${check.name} is ${check.state}`))].join(', ');
   const link = (url) => (/^https?:\/\/\S+$/.test(url) ? ` See ${url}` : '');
-  const red = open.filter((check) => ['failure', 'timed_out'].includes(check.state));
+  const red = open.filter((check) => RED.includes(check.state));
   const failed = [...new Set(red.map((check) => `${check.name} failed.${link(check.url)}`))];
-  return open.length ? { why: say(open), stuck: say(open.filter((check) => check.final)), failed } : null;
+  const jobs = red.map((check) => check.job).filter(Boolean);
+  return open.length ? { why: say(open), stuck: say(open.filter((check) => check.final)), failed, jobs } : null;
 }
 
 // Tells the lead once, and says in the pull request when main gets in its way. That is a comment, because the
@@ -518,8 +524,15 @@ async function follow(config, gh, pr) {
   const failed = runs.filter((run) => run.status === 'completed' && ['failure', 'timed_out', 'startup_failure'].includes(run.conclusion));
   const why = [];
   if (now.mergeable_state === 'dirty' && !forPerson) why.push(`${config.base} moved on and the branch has conflicts now.`);
-  for (const run of failed) why.push(await describe(gh, run));
-  if (why.length) return sendToBuilder(why);
+  const jobs = [];
+  for (const run of failed) {
+    const found = await describe(gh, run);
+    why.push(found.line);
+    jobs.push(...found.jobs);
+  }
+  // The builder can't open a log, so the task quotes it. Only this program has the token to read it.
+  const withLogs = async (lines, of) => [...lines, await failureLogs(gh, of)].filter(Boolean);
+  if (why.length) return sendToBuilder(await withLogs(why, jobs));
   if (!forPerson && runs.some((run) => ['cancelled', 'action_required', 'stale'].includes(run.conclusion))) {
     tell(config, config.reportTo, 'result', pr.id, `Needs a look: ${pr.title}`, `A workflow was cancelled or waits for a person: ${now.html_url}`, 'needs-person');
     sentBack();
@@ -528,7 +541,7 @@ async function follow(config, gh, pr) {
   // Required checks are judged when all workflow runs are completed, also while GitHub still blocks the merge.
   if (!runs.length || runs.some((run) => run.status !== 'completed')) return waits;
   const open = await notGreen(config, gh, pr.sha, runs);
-  if (open?.failed.length) return sendToBuilder(open.failed);
+  if (open?.failed.length) return sendToBuilder(await withLogs(open.failed, open.jobs));
   const baseChanges = await baseChangesOf(gh, pr.number);
   if (baseChanges.some((id) => !pr.baseChanges?.includes(id))) {
     const changed = `The base branch of the pull request was changed after the review, so the review doesn't count any more. Check that the change is still right for ${config.base} and hand it over again for a new review, also when there is nothing to change.`;
