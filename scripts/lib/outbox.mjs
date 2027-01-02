@@ -183,8 +183,9 @@ export function isProtected(config, file) {
 }
 
 // The settings for one thread. Only root and the owner of the settings may open paths, with a folder and a file
-// that nobody else can write. The file holds the number of the user who may hand the change in. With "writer"
-// it has to be that user, so that nobody else can use the opening. Anything else opens nothing.
+// that nobody else can write. The first line of the file holds the number of the user who may hand the change
+// in. With "writer" it has to be that user, so that nobody else can use the opening. Each further line names
+// one of "openPaths", and with none of them all of these open. Anything else opens nothing.
 export function forThread(config, thread, writer) {
   const trusted = (path, isKind) => {
     try {
@@ -194,9 +195,12 @@ export function forThread(config, thread, writer) {
       return false;
     }
   };
-  const isTheirs = () => writer === undefined || readFileSync(join(config.openDir, thread), 'utf8').trim() === String(writer);
+  const lines = () => readFileSync(join(config.openDir, thread), 'utf8').split('\n').map((line) => line.trim()).filter(Boolean);
+  const isTheirs = () => writer === undefined || lines()[0] === String(writer);
   const isOpen = config.openDir && ID.test(thread) && trusted(config.openDir, (stat) => stat.isDirectory()) && trusted(join(config.openDir, thread), (stat) => stat.isFile()) && isTheirs();
-  return isOpen ? { ...config, opened: config.openPaths } : config;
+  if (!isOpen) return config;
+  const named = lines().slice(1);
+  return { ...config, opened: config.openPaths.filter((path) => !named.length || named.includes(path)) };
 }
 
 // Whether one of these names or patterns fits. They count in every folder. * stands for any text within one name

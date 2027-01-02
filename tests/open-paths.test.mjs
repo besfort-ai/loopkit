@@ -29,6 +29,13 @@ test('only a named thread may change workflows, and nothing else', { skip: proce
   assert.equal(closedFor(4321), false);
   assert.equal(closedFor(4322), true);
   assert.equal(closedFor(null), true);
+  // Only what the file names, out of what the settings allow.
+  const wider = { ...config, protectedPaths: [...config.protectedPaths, 'decisions'], openPaths: ['.github/workflows', 'decisions'] };
+  writeFileSync(marker, '4321\ndecisions\nAGENTS.md\n');
+  assert.equal(isProtected(forThread(wider, THREAD, 4321), 'decisions/0001-a.md'), false);
+  assert.equal(isProtected(forThread(wider, THREAD, 4321), workflow), true);
+  assert.equal(isProtected(forThread(wider, THREAD, 4321), 'AGENTS.md'), true);
+  writeFileSync(marker, '4321\n');
   assert.equal(isClosed(THREAD), false);
   assert.equal(isClosed(OTHER), true);
   for (const file of ['.github/dependabot.yml', '.github/workflows/CLAUDE.md', 'AGENTS.md', 'sub/.github/workflows/ci.yml']) {
