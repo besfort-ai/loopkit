@@ -18,11 +18,11 @@ export function hasSecret(text) {
   return SECRETS.some((re) => re.test(text));
 }
 
-export function writeAtomic(path, text, { exclusive = false } = {}) {
+export function writeAtomic(path, text, { exclusive = false, mode = 0o644 } = {}) {
   // Git does not carry empty folders, so a fresh clone of the mailbox may lack some.
   mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.${randomBytes(4).toString('hex')}.tmp`;
-  const fd = openSync(tmp, 'wx', 0o644);
+  const fd = openSync(tmp, 'wx', mode);
   try {
     try {
       // Not writeSync(), which may write only a part when the disk becomes full, without an error.

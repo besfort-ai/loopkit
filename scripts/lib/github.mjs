@@ -9,8 +9,8 @@ export function github(config, tokenFile = config.tokenFile) {
   // Read each time, so a renewed token works without a restart.
   const token = () => readFileSync(tokenFile, 'utf8').trim();
   const gh = {
-    async rest(method, path, body) {
-      const res = await fetch(`${config.api ?? API}/repos/${config.slug}${path}`, {
+    async call(method, address, path, body) {
+      const res = await fetch(`${config.api ?? API}${address}`, {
         method,
         headers: {
           accept: 'application/vnd.github+json',
@@ -24,6 +24,13 @@ export function github(config, tokenFile = config.tokenFile) {
       const text = await res.text();
       if (!res.ok) throw Object.assign(new Error(`GitHub ${method} ${path}: ${res.status} ${text.slice(0, 300)}`), { status: res.status });
       return text ? JSON.parse(text) : null;
+    },
+    rest: (method, path, body) => gh.call(method, `/repos/${config.slug}${path}`, path, body),
+    // For what the other calls don't tell. An answer with errors is an error, also when it has some data.
+    async graphql(query, variables) {
+      const answer = await gh.call('POST', '/graphql', '/graphql', { query, variables });
+      if (answer?.errors || !answer?.data) throw new Error(`GitHub POST /graphql: ${JSON.stringify(answer?.errors ?? null).slice(0, 300)}`);
+      return answer.data;
     },
     // Every page of a list, or an error. Half a list must never pass as the whole one. "key" names the list
     // where GitHub wraps it in an object.
