@@ -23,12 +23,13 @@ export const OUTBOX_DEFAULTS = {
   uiPaths: [],
 };
 
-// Never follows a link, which could point at a file only this program may read.
-export function readRegular(path, max) {
+// Never follows a link, which could point at a file only this program may read. "seen" gets the file's facts.
+export function readRegular(path, max, seen) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.size > max) throw new Error(`${path} is not a file of a sane size`);
+    seen?.push(stat);
     return readFileSync(fd);
   } finally {
     closeSync(fd);
@@ -37,7 +38,8 @@ export function readRegular(path, max) {
 
 // Returns the note, the digest of note and bundle together, and the path of the copied bundle.
 export function collect(config, file, dir) {
-  const raw = readRegular(join(config.outbox, file), MAX_NOTE);
+  const stats = [];
+  const raw = readRegular(join(config.outbox, file), MAX_NOTE, stats);
   let note;
   try {
     note = JSON.parse(raw);
@@ -52,7 +54,9 @@ export function collect(config, file, dir) {
   // Without the field the note is from before it existed. That stays undefined, so that the reviewer can be told.
   const forPerson = note.forPerson === undefined ? undefined : string(note.forPerson);
   const checkSummary = string(note.checkSummary).slice(0, 2000);
-  const data = readRegular(join(config.outbox, `${note.id}.bundle`), MAX_BUNDLE);
+  const data = readRegular(join(config.outbox, `${note.id}.bundle`), MAX_BUNDLE, stats);
+  // The user who wrote both files, when nobody else could have changed them. Null opens no protected path.
+  const writer = stats.every((stat) => stat.uid === stats[0].uid && !(stat.mode & 0o022)) ? stats[0].uid : null;
   mkdirSync(dir, { recursive: true });
   const bundle = join(dir, `${note.id}.bundle`);
   writeFileSync(bundle, data);
@@ -71,6 +75,7 @@ export function collect(config, file, dir) {
     },
     digest: createHash('sha256').update(createHash('sha256').update(raw).digest()).update(data).digest('hex'),
     bundle,
+    writer,
   };
 }
 
@@ -178,8 +183,9 @@ export function isProtected(config, file) {
 }
 
 // The settings for one thread. Only root and the owner of the settings may open paths, with a folder and a file
-// that nobody else can write. Anything else opens nothing.
-export function forThread(config, thread) {
+// that nobody else can write. The file holds the number of the user who may hand the change in. With "writer"
+// it has to be that user, so that nobody else can use the opening. Anything else opens nothing.
+export function forThread(config, thread, writer) {
   const trusted = (path, isKind) => {
     try {
       const stat = lstatSync(path);
@@ -188,7 +194,8 @@ export function forThread(config, thread) {
       return false;
     }
   };
-  const isOpen = config.openDir && ID.test(thread) && trusted(config.openDir, (stat) => stat.isDirectory()) && trusted(join(config.openDir, thread), (stat) => stat.isFile());
+  const isTheirs = () => writer === undefined || readFileSync(join(config.openDir, thread), 'utf8').trim() === String(writer);
+  const isOpen = config.openDir && ID.test(thread) && trusted(config.openDir, (stat) => stat.isDirectory()) && trusted(join(config.openDir, thread), (stat) => stat.isFile()) && isTheirs();
   return isOpen ? { ...config, opened: config.openPaths } : config;
 }
 
@@ -254,12 +261,12 @@ export function linesBetween(config, ...range) {
 }
 
 // Returns why this change may not become public, or an empty string.
-export function inspect(config, note, sha) {
+export function inspect(config, note, sha, writer) {
   if (!sha) return 'its bundle is broken';
   const start = meetingPoint(config, sha);
   if (!start) return 'its history does not start from one point of the main branch';
   const files = (filter) => mustGit(config.repo, [...DIFF, '--name-only', '--no-renames', '-z', `--diff-filter=${filter}`, start, sha, '--']).split('\0').filter(Boolean);
-  const allowed = forThread(config, note.thread);
+  const allowed = forThread(config, note.thread, writer);
   const touched = files('ACDMT').filter((file) => isProtected(allowed, file));
   if (touched.length) return `it changes protected files (${touched.join(', ')}), which only a person may do`;
   // ":<old mode> <new mode> <old id> <new id> <status>", then the path

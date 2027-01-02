@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'n
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { OUTBOX_DEFAULTS, forThread, isProtected } from '../scripts/lib/outbox.mjs';
+import { OUTBOX_DEFAULTS, collect, forThread, isProtected } from '../scripts/lib/outbox.mjs';
 import { loadConfig } from '../scripts/lib/proc.mjs';
 
 const THREAD = '20260101T000000000Z-0123abcd';
@@ -23,7 +23,12 @@ test('only a named thread may change workflows, and nothing else', { skip: proce
 
   mkdirSync(config.openDir, { mode: 0o755 });
   const marker = join(config.openDir, THREAD);
-  writeFileSync(marker, '', { mode: 0o644 });
+  writeFileSync(marker, '4321\n', { mode: 0o644 });
+  // The publisher opens only for the user the file names.
+  const closedFor = (writer) => isProtected(forThread(config, THREAD, writer), workflow);
+  assert.equal(closedFor(4321), false);
+  assert.equal(closedFor(4322), true);
+  assert.equal(closedFor(null), true);
   assert.equal(isClosed(THREAD), false);
   assert.equal(isClosed(OTHER), true);
   for (const file of ['.github/dependabot.yml', '.github/workflows/CLAUDE.md', 'AGENTS.md', 'sub/.github/workflows/ci.yml']) {
@@ -37,4 +42,16 @@ test('only a named thread may change workflows, and nothing else', { skip: proce
   chmodSync(marker, 0o644);
   chmodSync(config.openDir, 0o777);
   assert.equal(isClosed(THREAD), true);
+});
+
+test('the writer of a note is known only when nobody else can change its files', { skip: process.platform === 'win32' }, () => {
+  const outbox = mkdtempSync(join(tmpdir(), 'loop-outbox-'));
+  const note = { id: THREAD, thread: THREAD, title: 'T', publicText: 'P' };
+  writeFileSync(join(outbox, `${THREAD}.json`), JSON.stringify(note), { mode: 0o640 });
+  writeFileSync(join(outbox, `${THREAD}.bundle`), 'x');
+  chmodSync(join(outbox, `${THREAD}.bundle`), 0o640);
+  const read = () => collect({ ...OUTBOX_DEFAULTS, outbox }, `${THREAD}.json`, join(outbox, 'copy')).writer;
+  assert.equal(read(), process.getuid());
+  chmodSync(join(outbox, `${THREAD}.bundle`), 0o660);
+  assert.equal(read(), null);
 });

@@ -180,12 +180,12 @@ async function publishProof(config, gh, note, at) {
 // "again" collects the digests of the changes that need a new review, and "waiting" what each of them waits for.
 // "from" is the builder and its outbox. "round" says who reviews, when several agents may.
 async function publish(config, gh, file, from, { again, waiting, round }) {
-  const { note, digest, bundle } = collect({ ...config, outbox: from.outbox }, file, join(config.state, 'incoming'));
+  const { note, digest, bundle, writer } = collect({ ...config, outbox: from.outbox }, file, join(config.state, 'incoming'));
   try {
     if (round && !round.hasThread(note, from.agent)) return '';
     const { builder, keepCommits } = readTask(config, note);
     const work = await unpack(config, note, bundle);
-    const problem = inspect(config, note, work) || (keepCommits && inspectCommits(forThread(config, note.thread), work));
+    const problem = inspect(config, note, work, writer) || (keepCommits && inspectCommits(forThread(config, note.thread, writer), work));
     if (problem) {
       tell(config, config.reportTo, 'result', note.id, `Not published: ${note.title}`, `The change stays on this machine because ${problem}.`, 'needs-person');
       return 'refused';
