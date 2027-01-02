@@ -3054,6 +3054,16 @@ test('a change to the user interface without proof from a browser is refused by 
   assert.match(s.fixes()[0].body, /no proof from a browser/);
 });
 
+test('only the review of a change to the user interface holds it to Modern Web Guidance', async (t) => {
+  for (const [files, expected] of [[{ 'page.html': '<p>hi</p>\n' }, true], [{ 'new.txt': 'hi\n' }, false]]) {
+    const s = await setup(t, UI);
+    s.handOver(files, expected ? { proof: { shots: SHOTS } } : {});
+    const prompt = await reviewPrompt(s);
+    assert.equal(prompt.includes('Modern Web Guidance'), expected);
+    for (const word of ['semantic HTML', 'accessibility', 'popover', 'dialog', 'legacy']) assert.equal(prompt.includes(word), expected, word);
+  }
+});
+
 test('proof with errors or without both screenshots is refused', async (t) => {
   const cases = [
     [{ shots: SHOTS, consoleErrors: ['TypeError: x is undefined'] }, /errors in the console/],

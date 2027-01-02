@@ -31,6 +31,7 @@ import { MAX_TAKEOVERS, checkMinutes, filesOf, isLong, loadWork, saveWork } from
 import { SECRET, cleanSandboxStubs, commitSafe, continueFrom, keepWork, openConflicts, stagedHasSecret } from './lib/unfinished.mjs';
 import { minutesSince, usageArgs } from './lib/usage.mjs';
 import { readVisibility } from './lib/visibility.mjs';
+import { BUILD_GUIDANCE } from './lib/web-guidance.mjs';
 
 const DEFAULTS = {
   visibilityFile: '',
@@ -179,6 +180,7 @@ function buildPrompt(config, msg, history, tree, lastFailure, draft, isPrivate, 
     keepCommits ? KEEP_COMMITS : '',
     `- Never weaken, skip or delete a test or a check to get green.`,
     isPrivate ? FOR_PRIVATE : FOR_PUBLIC,
+    config.uiPaths.length ? BUILD_GUIDANCE : '',
     `- Give two texts. publicText goes into the commit and the pull request: for somebody who reads the code, what the whole change on this branch does and why, anything a reader has to know such as a change that breaks something, and one or two lines on the tests. At most ${MAX_PUBLIC_TEXT} characters. workNotes stay private: what didn't run and why, what is left, patches for somebody else, anything about the machine. None of that goes into title or publicText.`,
     `- Go ahead on your own with routine work, such as implementation choices, documentation and hygiene, and say in workNotes what you chose. A person is asked only for a legal or money decision, a question that nobody else can answer, a secret, account, DNS record or permission outside the repository, or a change to a file you may not change.`,
     `- forPerson is for exactly these, when the task isn't finished without them. A wish, an idea, a check after the merge or a follow-up doesn't belong there. It is private like workNotes. At most ${MAX_FOR_PERSON} characters: the rest is cut, and a patch that is cut can't be applied. Say all that is still left for the whole change on this branch, also what an earlier result already said. Leave it empty when nothing is left.`,

@@ -2273,6 +2273,17 @@ test('a change to the user interface leaves only with proof from a browser', (t)
   assert.deepEqual(readdirSync(join(s.dir, 'work')), []);
 });
 
+test('the builder of a repository with a user interface is pointed to Modern Web Guidance', (t) => {
+  for (const [extra, expected] of [[{ uiPaths: ['*.html'] }, true], [{}, false]]) {
+    const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: done() }], extra);
+    s.send();
+    s.run();
+    const { prompt } = s.calls()[0];
+    assert.equal(prompt.includes('Modern Web Guidance'), expected);
+    assert.equal(prompt.includes('modern-web-guidance skill'), expected);
+  }
+});
+
 test('a change outside the user interface is not asked for proof', (t) => {
   const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: done() }], { uiPaths: ['*.html'], checks: ['test -z "$LOOP_PROOF_DIR"'] });
   s.send();

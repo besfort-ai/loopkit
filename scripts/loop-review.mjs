@@ -21,6 +21,7 @@ import { textProblem } from './lib/public-text.mjs';
 import { ownTurns, writeCard } from './lib/team.mjs';
 import { minutesSince } from './lib/usage.mjs';
 import { readVisibility } from './lib/visibility.mjs';
+import { REVIEW_GUIDANCE } from './lib/web-guidance.mjs';
 
 const DEFAULTS = {
   ...OUTBOX_DEFAULTS,
@@ -116,6 +117,7 @@ function buildPrompt(config, note, diff, isPrivate, commits, { byHand, unshown }
     shots
       ? `The change touches the user interface. Screenshots of a run in a real browser are these files: ${shots.join(', ')}. Open each one with Read. Refuse when they don't show the changed screens on desktop and on mobile, or show a broken layout or an error${isPrivate ? ' or a secret' : ', a secret or anything else that must not become public'}.`
       : '',
+    shots ? REVIEW_GUIDANCE : '',
     wrap('diff', diff),
     ...commits.map(({ commit, text, isMerge, diff: own }) => wrap('commit', isMerge ? `${text}\n\n(a merge)` : `${text}\n\n${own}`, ` id="${commit}"`)),
     ...byHand.map(({ commit, diff: own }) => wrap('solved-by-hand', own, ` commit="${commit}"`)),
