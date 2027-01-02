@@ -15,7 +15,7 @@ import { askClaude } from './lib/claude.mjs';
 import { LIMIT_SUBJECT, dayBudget, limitMessage } from './lib/day-budget.mjs';
 import { hasSecret, writeAtomic } from './lib/files.mjs';
 import { inspectCommits, newCommits, newMerges, readCommit } from './lib/keep-commits.mjs';
-import { OUTBOX_DEFAULTS, changedFiles, changedLineCount, changesUi, checkUiPaths, collect, inspect, linesBetween, meetingPoint, readRegular, uiProblem, unpack } from './lib/outbox.mjs';
+import { OUTBOX_DEFAULTS, changedFiles, changedLineCount, changesUi, checkGeneratedPaths, checkUiPaths, collect, countLines, inspect, linesBetween, meetingPoint, readRegular, uiProblem, unpack } from './lib/outbox.mjs';
 import { DIFF, baseRef, fence, findForbidden, git, loadConfig, mail, mustGit, sleep, stopOnSignal } from './lib/proc.mjs';
 import { textProblem } from './lib/public-text.mjs';
 import { ownTurns, writeCard } from './lib/team.mjs';
@@ -41,6 +41,8 @@ const DEFAULTS = {
   maxDiffLines: 1500,
   fixGraceLines: 250,
   maxDiffKb: 300,
+  // Names or patterns of generated files. Their lines don't count for maxDiffLines and fixGraceLines.
+  generatedPaths: [],
   pollSeconds: 60,
   stopSeconds: 10,
 };
@@ -196,18 +198,29 @@ async function review(config, day, note, bundle, isPrivate, turn, took) {
   const merges = newMerges(config, sha);
   // The same change can be in the difference at the end and in its commits, so the larger of the two counts.
   const history = [...commits.flatMap(({ text, isMerge, diff: own }) => [text, isMerge ? '' : own]), ...merges.byHand.map(({ diff: own }) => own)].join('\n');
+  // The texts of the commits are counted as written by hand, whatever they look like.
+  const inHistory = [
+    ...commits.flatMap(({ text, isMerge, diff: own }) => [{ byHand: changedLineCount(text), generated: 0 }, countLines(config, isMerge ? '' : own)]),
+    ...merges.byHand.map(({ diff: own }) => countLines(config, own)),
+  ].reduce((sum, part) => ({ byHand: sum.byHand + part.byHand, generated: sum.generated + part.generated }), { byHand: 0, generated: 0 });
+  const atEnd = countLines(config, diff);
+  const { byHand, generated } = atEnd.byHand >= inHistory.byHand ? atEnd : inHistory;
+  // Which model reviews depends on all lines, also the generated ones.
   const lines = Math.max(...[diff, history].map(changedLineCount));
+  const sizes = `${byHand} changed lines by hand and ${generated} generated`;
   took.lines = linesBetween(config, start, sha);
   const followUp = config.fixGraceLines > 0 && (turn ? turn.followUp === true : isFollowUpRound(config, note));
   const maxLines = config.maxDiffLines + (followUp ? config.fixGraceLines : 0);
-  if (lines > maxLines) {
+  if (byHand > maxLines) {
     const graceNote = followUp ? ` (including ${config.fixGraceLines} grace lines for follow-up fixes)` : '';
-    return { approve: false, text: `The change has ${lines} changed lines. The limit for one review is ${maxLines}${graceNote}. Split it into smaller tasks.` };
+    const [has, unit] = config.generatedPaths.length ? [sizes, ' by hand'] : [`${byHand} changed lines`, ''];
+    return { approve: false, text: `The change has ${has}. The limit for one review is ${maxLines}${unit}${graceNote}. Split it into smaller tasks.` };
   }
 
   const kb = Math.ceil(Math.max(Buffer.byteLength(diff), Buffer.byteLength(history)) / 1024);
   if (kb > config.maxDiffKb) {
-    return { approve: false, text: `The change is ${kb} KB. The limit for one review is ${config.maxDiffKb} KB. Split it into smaller tasks.` };
+    const split = config.generatedPaths.length ? ` It has ${sizes}.` : '';
+    return { approve: false, text: `The change is ${kb} KB. The limit for one review is ${config.maxDiffKb} KB.${split} Split it into smaller tasks.` };
   }
 
   const blocked = checkDay(config, day, note.id);
@@ -340,6 +353,7 @@ async function main() {
   if (!values.config) throw new Error('usage: loop-review --config loop.review.json [--once]');
   const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['outbox', 'verdicts', 'repo', 'work', 'mail', 'visibilityFile'] });
   checkUiPaths(config, resolve(values.config));
+  checkGeneratedPaths(config, resolve(values.config));
   mkdirSync(config.work, { recursive: true });
   stopOnSignal(config);
   const day = dayBudget(config, join(config.work, 'day-costs.review.json'));

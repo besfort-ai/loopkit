@@ -132,16 +132,21 @@ export const isProtected =(config, file) => config.protectedPaths.some((name) =>
 // and ** for any folders. A slash or "./" in front changes nothing, so that such a name can't miss without a word.
 export const cleanName = (name) => name.trim().replace(/^(\.?\/)+/, '').replace(/\/+$/, '');
 const WILD = { '**/': '(.*/)?', '**': '.*', '*': '[^/]*' };
-export function matchesPath(names, file) {
+// With "itself", a name has to fit the end of the path, so that a folder with such a name doesn't count.
+export function matchesPath(names, file, { itself = false } = {}) {
   const pattern = (name) => plain(cleanName(name)).split(/(\*\*\/|\*\*|\*)/).map((part) => WILD[part] ?? RegExp.escape(part)).join('');
-  return names.some((name) => new RegExp(pattern(name), 's').test(plain(file)));
+  return names.some((name) => new RegExp(`${pattern(name)}${itself ? '$' : ''}`, 's').test(plain(file)));
 }
 
-export function checkUiPaths({ uiPaths }, path) {
-  if (!Array.isArray(uiPaths) || !uiPaths.every((name) => typeof name === 'string' && cleanName(name))) {
-    throw new Error(`uiPaths in ${path} has to be a list of names or patterns, for example ["web", "*.css"]`);
+function checkPathList(config, key, path, example) {
+  const names = config[key];
+  if (!Array.isArray(names) || !names.every((name) => typeof name === 'string' && cleanName(name))) {
+    throw new Error(`${key} in ${path} has to be a list of names or patterns, for example ${example}`);
   }
 }
+
+export const checkUiPaths = (config, path) => checkPathList(config, 'uiPaths', path, '["web", "*.css"]');
+export const checkGeneratedPaths = (config, path) => checkPathList(config, 'generatedPaths', path, '["*_templ.go"]');
 
 export const changesUi = (config, files) => files.some((file) => matchesPath(config.uiPaths, file));
 
@@ -156,6 +161,25 @@ export const SKIPS_TESTS =/\[(skip ci|ci skip|no ci|skip actions|actions skip)\]
 
 // Counts added and removed lines in a unified diff (matching loop-review's limit check).
 export const changedLineCount = (diff) => diff.split('\n').filter((line) => /^[+-]/.test(line)).length;
+
+// Whether the part of a difference that is about one file is about a generated one. Each of its names has to fit.
+// A name that git had to put in quotes doesn't count as fitting.
+function isGenerated(config, part) {
+  const end = part.indexOf('\n@@ ');
+  const header = part.slice(0, end < 0 ? part.length : end).split('\n');
+  const names = header
+    .filter((line) => /^(---|\+\+\+) /.test(line) && line.slice(4) !== '/dev/null')
+    .map((line) => /^(?:--- a|\+\+\+ b)\/([^\t]*)\t?$/.exec(line)?.[1]);
+  return names.length > 0 && names.every((name) => name !== undefined && matchesPath(config.generatedPaths, name, { itself: true }));
+}
+
+// The changed lines of a difference made with DIFF, those of files in generatedPaths apart from the others.
+export function countLines(config, diff) {
+  const count = { byHand: 0, generated: 0 };
+  // Only "\n" ends a line here. Other line ends can stand inside a line of a file and must not start a part.
+  for (const part of diff.split(/(?<=\n)(?=diff --git )/)) count[isGenerated(config, part) ? 'generated' : 'byHand'] += changedLineCount(part);
+  return count;
+}
 
 // The added and removed lines of a difference, without the lines that name its files. Undefined when git can't tell.
 export function linesBetween(config, ...range) {

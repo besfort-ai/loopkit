@@ -335,6 +335,20 @@ Needs `outbox`, `verdicts` (a folder only the reviewer can write to), `repo` (it
 
 Optional tiered review routing: set `smallModel` (for example `"sonnet"`), `smallEffort`, `smallDiffLines` (default `150`), and `escalatePaths` (path names that always use `model`, such as `"auth"` or `"migrations"`). Small diffs that touch no protected or escalated path run on `smallModel`; larger or sensitive diffs stay on `model` (default `"opus"`).
 
+### Generated files
+
+`maxDiffLines` (default 1500) limits the changed lines of one change, and `fixGraceLines` (default 250) adds to it for a fix. Generated files can be left out of that count:
+
+```json
+"generatedPaths": ["*_templ.go"]
+```
+
+The entries are names or patterns as in [`uiPaths`](#proof-from-a-browser), but each has to fit the file itself: `x_templ.go/other.go` counts, and a whole folder is written as `gen/**`. Put the same list into the settings of `loop-run` and `loop-review`. Without it every line counts.
+
+**Only list files that a check makes again and compares**, or nobody notices a change by hand in them.
+
+Only the count of lines changes. These files still count for `maxDiffKb` and `smallDiffLines`, the searches for secrets and `forbidden`, the protected paths and the rule against removing tests look at them, and the reviewer gets the whole difference.
+
 ## loop-publish
 
 Needs `agent`, `builder`, `reportTo`, `mail`, `outbox`, `verdicts`, `repo` (its own bare clone, with the name and address for commits set in it), `state`, `slug` and `tokenFile`.

@@ -43,8 +43,9 @@ export function fence() {
 // The full name, because a tag or a branch called "origin/main" would win over the short one.
 export const baseRef = (config) => `refs/remotes/origin/${config.base}`;
 
-// Shows every change as text, whatever .gitattributes, .gitmodules or the git settings say.
-export const DIFF = ['diff', '--text', '--no-ext-diff', '--no-textconv', '--no-color', '--ignore-submodules=none'];
+// Shows every change as text, whatever .gitattributes, .gitmodules or the git settings say. The names of files
+// always have the same prefixes, by which countLines() reads them.
+export const DIFF = ['diff', '--text', '--no-ext-diff', '--no-textconv', '--no-color', '--ignore-submodules=none', '--src-prefix=a/', '--dst-prefix=b/'];
 
 // Looks for private words and codes in what would become public. Of a diff only the added lines count.
 export function findForbidden(patterns, { diff = '', ...texts }) {
