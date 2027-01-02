@@ -26,7 +26,7 @@ The builder hands over its texts in fields of their own, besides the title:
 | --- | --- | --- |
 | `publicText` | For somebody who reads the code: what changed and why, what a reader has to know such as a change that breaks something, and one or two lines on the tests. At most 1,500 characters. | The commit, the pull request, the outbox note and the report |
 | `workNotes` | What didn't run and why, what is left, patches for somebody else, anything about the machine. | The outbox note, the report and the result of a merge, never anything public |
-| `forPerson` | What a person has to do before the task is finished: a patch for a file the agent may not change, a setting, a key, a trial that needs another machine. Not a wish or an idea. At most 4,000 characters. Empty when there is nothing. | The outbox note, the report and the reviewer, never anything public |
+| `forPerson` | What a person has to do before the task is finished: a legal or money decision, a question nobody else can answer, a secret, account, DNS record or permission outside the repository, or a patch for a file the agent may not change. Routine work is decided by the agent. Not a check after the merge, a wish or an idea. At most 4,000 characters. Empty when there is nothing. | The outbox note, the report and the reviewer, never anything public |
 
 The note in the outbox has the fields `title`, `publicText`, `workNotes` and `forPerson`. A note without `forPerson`, or a pull request opened from one, counts as nothing left. The report in the mailbox is the public text, followed by the work notes under the line `Work notes:` and by `forPerson` under the line `For a person:`. Work notes longer than 15,000 characters are cut, and `forPerson` at 4,000. Without a change the public text has no limit. A report that is then too long for one message of the mailbox is cut where the work notes end, a line says so, and `forPerson` follows whole. The report of a task that is parked after its last attempt was refused begins with the reason. The refused text follows, with its public text cut at the limit, or is left out when it holds something that looks like a secret. When the last attempt failed without an answer, such as a run that took too long, there is only that reason. What is there of the work follows, see [below](#unfinished-work).
 
@@ -98,6 +98,11 @@ A verdict from an older version doesn't name the kind and counts as made for a p
   - from the second attempt on, for example after a failed check.
   - from the first attempt on for a task that follows another task in the same thread, such as a fix after a review or an update to `main`.
   - from the first attempt on when `escalatePattern` matches the subject or body of the current message or of any earlier task in the thread. Only messages that may give instructions count. Results, and anything from an agent that may not hand out tasks, never choose the model.
+
+### Work that goes nowhere
+
+- A task is parked as stuck before its next attempt when, among its last five refused ones, the same failure came back three times or three ended with the same files. This matters with `maxAttempts` above 3.
+- When `breakerFailures` (default 3) of the last five tasks were parked as stuck or after their last attempt, the runner takes no new task for `breakerMinutes` (default 30) and shows `waiting`. New questions wait as well, although a question never counts as a failed task. Then it tries one: if a task is built, it goes on as before, and if it fails, it waits again. A task that has begun is not held back. With `breakerFailures` above 5, that many tasks in a row have to fail. `0` switches this off.
 
 ### What a check has to print
 
@@ -361,7 +366,7 @@ It refuses a change that touches `protectedPaths` (names that count in every fol
 
 It also refuses a note in the outbox that belongs to no message for the `builder` in the mailbox, or whose thread has lost its first task. Nothing is pushed then and nobody gets a message: `loop-publish` shows `trouble` with the id and tries again in each round. So when you clean up the mailbox, keep all messages of a thread until the lead has the result that its pull request is merged or closed. The publisher also reads them before it merges. If they are gone already, put them back, or take the `.json` and the `.bundle` of that note out of the outbox and give the task again.
 
-Unless the task asks to [keep its commits](#keep-the-commits), what it pushes is one new commit with the reviewed files, title and public text. The builder's own commits, their messages, the work notes and `forPerson` stay on the machine. The review text that `reviewerTokenFile` posts is replaced by a fixed sentence in three cases: when there are work notes or when `forPerson` isn't empty, because the reviewer has read them, and when the review text itself matches the patterns for work notes. A yes ends when `main` changes one of the same files before the change is merged.
+Unless the task asks to [keep its commits](#keep-the-commits), what it pushes is one new commit with the reviewed files, title and public text. The builder's own commits, their messages, the work notes and `forPerson` stay on the machine. The review text that `reviewerTokenFile` posts is replaced by a fixed sentence in three cases: when there are work notes or when `forPerson` isn't empty, because the reviewer has read them, and when the review text itself matches the patterns for work notes. A yes ends when `main` changes one of the same files before the change is merged, unless `loop-publish` can [bring the change up to date](#a-branch-that-fell-behind) itself.
 
 When the files in `.github/workflows` on `main` are no longer those the branch starts from, nothing is pushed, and the builder is asked to bring the branch up to date. GitHub would refuse the push, because the token has no right to change workflows.
 
@@ -378,6 +383,19 @@ Once all workflow runs of the commit are completed, the publisher looks at the r
 A private repository on GitHub's free plan can't have rules, and GitHub says so when it is asked for them. Then the names in `requiredChecks` count alone, for example `"requiredChecks": ["test"]`, and without a name nothing is merged there. GitHub doesn't hold a merge back in such a repository, so name every check that has to be green.
 
 A check that isn't a job of a GitHub Actions workflow needs a token that can also read checks and commit statuses. GitHub doesn't offer the permission for checks on fine-grained personal tokens. The token of a GitHub App can have it. With a token that can't read them, such a check counts as missing, and the lead is told once.
+
+### A branch that fell behind
+
+When `main` changed one of the same files, or the rules of the branch want it up to date (GitHub says `behind`), `loop-publish` merges `main` into the reviewed commit itself. The builder gets no task, and the new commit has to pass all checks before it is merged. A `reviewerTokenFile` approves it again.
+
+It does so only when the change stays line for line the one that was reviewed. The builder is asked instead:
+
+- at a conflict, or when the added and removed lines would differ.
+- when `main` has since removed a line that the change adds, or put back one that it removes, such as after a revert.
+- when the task keeps its commits, or the change touches the user interface, whose screenshots would be out of date.
+- before the first push, when the workflows on `main` changed too.
+
+A pull request that is left to a person stays as it is.
 
 ### Another commit on the pull request
 
@@ -496,7 +514,8 @@ No builder may write to the outbox or the verdicts of somebody else, and nobody 
 - **Only `loop-publish` decides**, in a file next to the `visibilityFile`. So nothing is given out twice, also not after a restart.
 - An agent at its limit gets nothing new. Neither does one that shows no sign of life for five minutes, or that waits for money or space.
 - **A builder asks for a task when it has nothing to do.** With several repositories it asks for the most urgent task of all of them. If several ask, the one with the most left in its week gets it, then the order in the settings counts. When what is left isn't known for one of them, the log says so once and the order counts. It becomes known with the first run in which Claude Code reports it.
-- A review goes to a reviewer that has nothing to do, then in the same order. If all are busy, one of them gets it anyway.
+- A review goes to a reviewer that has nothing to do, then in the same order. If all are busy, one of them gets it anyway. As long as that one hasn't begun it, because it is busy with something else or shows no sign of life, the review moves to one that becomes free.
+- An entry of `builders` or `reviewers` with `"fallback": true` gets work only when no other one is free for it. When such a builder asks first, the task waits until a free one has asked too. For example, let cloud agents go first and keep a local one as fallback.
 - A repository has one build at a time. A task starts two or three rounds (`pollSeconds`) after it was sent.
 - **Whoever worked on a task last also gets what follows in its thread**, and a task that goes on from it with `Continue-from:`, because the branch is in its clone. Keep an agent in the list as long as its work is open.
 

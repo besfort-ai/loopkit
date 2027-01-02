@@ -413,6 +413,8 @@ test('nothing goes out while the settings and the mailbox name different builder
     [{ builders: [s.lists.builders[1]] }, /builders has to name app too/],
     [{ builders: undefined, reviewers: undefined, verdicts: '' }, /lacks verdicts/],
     [{ takeoverMinutes: '10' }, /takeoverMinutes must be a number of 0 or more/],
+    [{ builders: [{ ...s.lists.builders[0], fallback: 'yes' }, s.lists.builders[1]] }, /fallback in builders has to be true or false/],
+    [{ reviewers: [{ ...s.lists.reviewers[0], fallback: 1 }] }, /fallback in reviewers has to be true or false/],
   ];
   for (const [change, message] of broken) {
     s.write('publish.json', { ...s.fixed, ...s.lists, ...change });
@@ -877,4 +879,160 @@ test('a review is parked instead of being taken over a fourth time', async (t) =
   assert.equal(parked.length, 1);
   assert.equal(parked[0].outcome, 'needs-person');
   assert.match(parked[0].body, /took the review over 3 times/);
+});
+
+test('a review that waits behind a busy reviewer goes to one that is free', async (t) => {
+  const s = setup(t, { app: [build()] }, { reviewers: ['rev', 'second', 'app'] });
+  s.know('rev', { week: 90 });
+  s.know('second', { week: 10 });
+  const id = s.task();
+  s.give();
+  s.build('app');
+  s.giveReview();
+  assert.equal(s.team().reviews[id].agent, 'rev');
+  s.elsewhere('rev', { running: true });
+  s.review('rev');
+  assert.equal(s.calls('rev').length, 1, 'it starts when asked, so hold the verdict back');
+  rmSync(s.at('rev', 'verdicts', `${id}.json`), { force: true });
+  s.review('second');
+  assert.match(s.publish(), /second takes the review over from rev, which is busy/);
+  assert.equal(s.team().reviews[id].agent, 'second');
+});
+
+test('a fallback agent gets work only when no other one is free', () => {
+  const card = (agent, more = {}) => ({ agent, away: false, limitedUntil: '', busy: false, weekLeft: 50, ...more });
+  assert.equal(choose([card('local', { fallback: true, weekLeft: 90 }), card('cloud')]).agent, 'cloud');
+  assert.equal(choose([card('local', { fallback: true }), card('cloud', { busy: true })]).agent, 'local');
+  assert.equal(choose([card('local', { fallback: true }), card('cloud', { limitedUntil: 'x' })]).agent, 'local');
+});
+
+// A change that "rev" has to review, and "second" is the only other one that may.
+async function waitingReview(t) {
+  const s = setup(t, { app: [build()] }, { reviewers: ['rev', 'second', 'app'] });
+  s.know('rev', { week: 90 });
+  s.know('second', { week: 10 });
+  const id = s.task();
+  s.give();
+  s.build('app');
+  s.giveReview();
+  assert.equal(s.team().reviews[id].agent, 'rev');
+  // What "rev" shows about itself from now on.
+  const shows = (change) => s.write('rev/verdicts/agent.card', { ...s.card('rev', 'verdicts'), at: new Date().toISOString(), ...change });
+  return { s, id, shows };
+}
+
+test('a review moves away from a reviewer that is silent or waits for money', async (t) => {
+  const old = (minutes) => new Date(Date.now() - minutes * 60_000).toISOString();
+  for (const gone of [{ at: old(6) }, { waits: 'The limit for 24 hours is used up.' }]) {
+    const { s, id, shows } = await waitingReview(t);
+    shows({ at: old(3) });
+    s.publish();
+    assert.equal(s.team().reviews[id].agent, 'rev', 'silent for a short time only');
+    shows(gone);
+    assert.match(s.publish(), /second takes the review over from rev, which is away/);
+    assert.equal(s.team().reviews[id].agent, 'second');
+  }
+});
+
+test('a review that is already running stays with its reviewer while another one is free', async (t) => {
+  const { s, id, shows } = await waitingReview(t);
+  shows({ busy: true, reviewing: id });
+  s.publish();
+  assert.equal(s.team().reviews[id].agent, 'rev');
+  shows({ busy: true, reviewing: other });
+  s.publish();
+  assert.equal(s.team().reviews[id].agent, 'second', 'the same reviewer, busy with something else');
+});
+
+test('a review that ends with an error is not shown as running any more', async (t) => {
+  const { s, id } = await waitingReview(t);
+  // A file in place of a folder, so that the start itself fails.
+  s.write('rev.review.json', { ...s.read('rev.review.json'), claude: s.at('token', 'claude') });
+  assert.match(s.review('rev'), new RegExp(`${id}\\.json: spawn ENOTDIR`));
+  assert.equal(s.card('rev', 'verdicts').reviewing, null);
+});
+
+// "app" is the fallback, and "second" has shown itself before there was a task.
+function fallbackBuilder(t, plans) {
+  const s = setup(t, plans);
+  s.write('publish.json', { ...s.fixed, ...s.lists, builders: [{ ...s.lists.builders[0], fallback: true }, s.lists.builders[1]] });
+  s.know('app', { week: 90 });
+  s.know('second', { week: 10 });
+  return s;
+}
+
+test('a fallback builder that asks first does not get the task while another one is free', async (t) => {
+  const s = fallbackBuilder(t);
+  s.build('second');
+  const id = s.task();
+  s.build('app');
+  s.publish();
+  assert.equal(s.card('app').wants, id);
+  assert.equal(s.card('second').wants, undefined);
+  assert.equal(s.team().build, null, 'the other one has not asked yet');
+  s.build('second');
+  s.publish();
+  assert.deepEqual(s.team().build, { id, agent: 'second' });
+});
+
+test('a fallback builder gets the task when the other one is busy, at its limit, away or can not build it', async (t) => {
+  const cases = {
+    busy: (s) => s.elsewhere('second', { running: true }),
+    limit: (s) => s.know('second', { limit: HOUR }),
+    away: (s) => s.write('second/outbox/agent.card', { ...s.card('second'), at: new Date(Date.now() - 6 * 60_000).toISOString() }),
+  };
+  for (const [name, change] of Object.entries(cases)) {
+    const s = fallbackBuilder(t);
+    s.build('second');
+    change(s);
+    if (name !== 'away') s.build('second');
+    const id = s.task();
+    s.build('app');
+    s.publish();
+    assert.deepEqual(s.team().build, { id, agent: 'app' }, name);
+  }
+  // The branch is with the fallback, so nobody else is waited for.
+  const s = fallbackBuilder(t, { app: [build()] });
+  const first = s.task();
+  s.build('app');
+  s.publish();
+  s.build('app');
+  s.build('second');
+  const { id } = s.mail(['send', '--as', 'lead', '--to', 'app', '--type', 'task', '--re', first, '--subject', 'Go on'], 'Please.');
+  s.build('app');
+  s.publish();
+  assert.deepEqual(s.team().build, { id, agent: 'app' });
+});
+
+for (const [name, setting, why] of [['money', { maxDayUsd: 1 }, /used up/], ['disk space', { minFreeGb: 1e9 }, /GB free for/]]) test(`a builder that waits for ${name} does not keep the task from a fallback`, async (t) => {
+  const s = fallbackBuilder(t);
+  s.write('second.run.json', { ...s.read('second.run.json'), ...setting });
+  if (setting.maxDayUsd) s.write('second/work/day-costs.run.json', { costs: [{ at: Date.now(), usd: 5 }] });
+  const id = s.task();
+  // It waits, so the program doesn't end by itself.
+  s.services.push(spawn(process.execPath, [join(scripts, 'loop-run.mjs'), '--config', s.at('second.run.json')], { env: { PATH: process.env.PATH, HOME: s.at('second') }, stdio: 'ignore' }));
+  for (const end = Date.now() + 60_000; s.mail(['status']).agents.second.beat?.state !== 'waiting'; ) {
+    assert.ok(Date.now() < end);
+    await new Promise((over) => setTimeout(over, 100));
+  }
+  assert.match(s.card('second').waits, why);
+  s.build('app');
+  s.publish();
+  assert.deepEqual(s.team().build, { id, agent: 'app' });
+});
+
+test('a fallback reviewer gets the review only when the other one is not free', async (t) => {
+  for (const isFree of [true, false]) {
+    const s = setup(t, { app: [build()] });
+    s.write('publish.json', { ...s.fixed, ...s.lists, reviewers: [{ ...s.lists.reviewers[0], fallback: true }, s.lists.reviewers[1]] });
+    s.know('rev', { week: 90 });
+    s.know('second', { week: 10 });
+    const id = s.task();
+    s.build('app');
+    s.publish();
+    s.build('app');
+    if (!isFree) s.know('second', { limit: HOUR });
+    s.giveReview();
+    assert.equal(s.team().reviews[id].agent, isFree ? 'second' : 'rev');
+  }
 });

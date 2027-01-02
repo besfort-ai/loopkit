@@ -18,7 +18,7 @@ import { beat } from './lib/beat.mjs';
 import { hasSecret, writeAtomic } from './lib/files.mjs';
 import { github } from './lib/github.mjs';
 import { asksToKeepCommits, inspectCommits, mergeCommitProblem, mergedProblem } from './lib/keep-commits.mjs';
-import { OUTBOX_DEFAULTS, changedFiles, changesUi, checkUiPaths, cleanName, collect, fetchBase, inspect, isOutdated, mainChanged, matchesPath, meetingPoint, readRegular, uiProblem, unpack } from './lib/outbox.mjs';
+import { OUTBOX_DEFAULTS, changedFiles, changesUi, checkUiPaths, cleanName, collect, fetchBase, inspect, isOutdated, mainChanged, matchesPath, meetingPoint, readRegular, uiProblem, unpack, updatedCommit } from './lib/outbox.mjs';
 import { baseRef, fitReport, git, loadConfig, mail, mustGit, mustNetworkGit, oneLine, sleep, stopOnSignal, tail } from './lib/proc.mjs';
 import { findWorkNotes, textProblem } from './lib/public-text.mjs';
 import { readTeam, teamPath, teamRound } from './lib/team.mjs';
@@ -130,6 +130,22 @@ function verdictFor({ verdicts }, note, digest) {
 const hasOldWorkflows = (config, { start }) => changedFiles(config, start, baseRef(config)).some((file) => file.startsWith('.github/workflows/'));
 
 const publishedRef = (note) => `refs/published/${note.branch}`;
+// The commit of the last push, whether or not it arrived.
+const sentRef = (note) => `refs/sent/${note.branch}`;
+
+async function push(config, gh, note, sha) {
+  mustGit(config.repo, ['update-ref', sentRef(note), sha]);
+  await mustNetworkGit(config, config.repo, ['push', '--quiet', remote(config), `${sha}:refs/heads/${note.branch}`], gh.gitEnv());
+  mustGit(config.repo, ['update-ref', publishedRef(note), sha]);
+}
+
+// A push can arrive and still end with an error. Then its commit is public, and the next one has to build on it.
+async function confirmPush(config, gh, note) {
+  const [sent, last] = [sentRef(note), publishedRef(note)].map((ref) => git(config.repo, ['rev-parse', '--verify', '--quiet', ref]).out);
+  if (!sent || sent === last) return;
+  const found = await mustNetworkGit(config, config.repo, ['ls-remote', remote(config), `refs/heads/${note.branch}`], gh.gitEnv());
+  if (found.split('\t')[0] === sent) mustGit(config.repo, ['update-ref', publishedRef(note), sent]);
+}
 
 // One commit with the reviewed files, title and public text, on top of what is already public of this branch.
 // So a refused version, and every step in between, never leaves the machine. Returns nothing when GitHub
@@ -220,8 +236,15 @@ async function publish(config, gh, file, from, { again, waiting, round }) {
     if (reviewFrom && note.id < reviewFrom) return 'needs a newer version';
     // A kept commit has to meet main where the reviewer saw it too.
     const kept = () => (meetingPoint(config, work) === verdict.start ? work : '');
-    const isOld = isOutdated(config, work, verdict) || hasOldWorkflows(config, verdict);
-    const sha = isOld ? '' : keepCommits ? kept() : reviewedCommit(config, note, work, verdict);
+    const isUi = config.uiPaths.length && changesUi(config, changedFiles(config, verdict.start, work));
+    // Main changed the same files. When that leaves the reviewed change as it is, it goes on with main taken in.
+    // Not with kept commits, and not with screenshots, which show the state before.
+    const outdated = isOutdated(config, work, verdict);
+    const updated = outdated && !keepCommits && !isUi && !hasOldWorkflows(config, verdict) ? updatedCommit(config, verdict, work) : null;
+    const reviewed = updated ? { ...verdict, start: updated.start, main: updated.start } : verdict;
+    const isOld = !updated && (outdated || hasOldWorkflows(config, verdict));
+    await confirmPush(config, gh, note);
+    const sha = isOld ? '' : keepCommits ? kept() : reviewedCommit(config, note, updated?.sha ?? work, reviewed);
     if (!sha) {
       askForUpdate(config, { ...note, builder });
       return 'sent back';
@@ -229,7 +252,7 @@ async function publish(config, gh, file, from, { again, waiting, round }) {
     const owner = config.slug.split('/')[0];
     const [open] = await gh.rest('GET', `/pulls?state=open&head=${owner}:${encodeURIComponent(note.branch)}&base=${config.base}`);
     const { person, asked, baseChanges, pushed: before = [], unsettled } = saved.number === open?.number ? saved : {};
-    const forPerson = personNote(config, { start: verdict.start, sha, person, keepCommits });
+    const forPerson = personNote(config, { start: reviewed.start, sha, person, keepCommits });
     // What the publisher pushed itself, also when the last push was cut off before it was noted down.
     const ours = [sha, git(config.repo, ['rev-parse', '--verify', '--quiet', publishedRef(note)]).out];
     const pushed = [...new Set([...before, ours[1], sha].filter(Boolean))];
@@ -259,7 +282,6 @@ async function publish(config, gh, file, from, { again, waiting, round }) {
       return '';
     }
     const text = { title: note.title, body: `${forPerson && `${forPerson}\n\n`}${note.publicText}\n\n---\nWritten and reviewed by automated agents.` };
-    const isUi = config.uiPaths.length && changesUi(config, changedFiles(config, verdict.start, sha));
     // The screenshots are for the pull request alone, not for the message of the merge.
     const shown = isUi ? { ...text, body: `${text.body}\n\n${await publishProof(config, gh, note, verdict.at)}` } : text;
     // The text first: if GitHub fails here, nothing is half done.
@@ -267,8 +289,7 @@ async function publish(config, gh, file, from, { again, waiting, round }) {
     // Before the push, so that its commit is known as our own, also when the round fails before the end.
     const known = open && saved.number === open.number && { ...saved, pushed };
     if (known) save(config, known);
-    await mustNetworkGit(config, config.repo, ['push','--quiet', remote(config), `${sha}:refs/heads/${note.branch}`], gh.gitEnv());
-    mustGit(config.repo, ['update-ref', publishedRef(note), sha]);
+    await push(config, gh, note, sha);
     // This version is public now, also when the round fails before the end, so the report has to hold its notes.
     if (known) save(config, { ...known, workNotes: note.workNotes });
     const { number } = open ?? (await gh.rest('POST', '/pulls', { ...shown, head: note.branch, base: config.base }));
@@ -278,7 +299,7 @@ async function publish(config, gh, file, from, { again, waiting, round }) {
       const keep = note.workNotes || note.forPerson || findWorkNotes(String(verdict.text ?? ''));
       await reviewer.rest('POST', `/pulls/${number}/reviews`, { commit_id: sha, event: 'APPROVE', body: String((!keep && verdict.text) || 'Approved by automated review.') });
     }
-    save(config, { number, thread: note.thread, id: note.id, builder, ...text, sha, pushed, unsettled, start: verdict.start, main: verdict.main, keepCommits, person: Boolean(forPerson), asked, baseChanges, reviewFrom, forPerson: note.forPerson, workNotes: note.workNotes, private: verdict.private === true });
+    save(config, { number, thread: note.thread, id: note.id, builder, ...text, sha, pushed, unsettled, publicText: note.publicText, start: reviewed.start, main: reviewed.main, keepCommits, person: Boolean(forPerson), asked, baseChanges, reviewFrom, forPerson: note.forPerson, workNotes: note.workNotes, private: verdict.private === true });
     return `pull request ${number}`;
   } finally {
     rmSync(bundle, { force: true });
@@ -418,8 +439,41 @@ function settle(config, pr, url, forPerson) {
   return save(config, { ...pr, late: 0, unsettled: false, sentBack: undefined });
 }
 
+const APPROVED_UPDATE = 'Approved by automated review. The base branch was then merged in without conflicts, and the change is the reviewed one.';
+
+// Takes main into an open pull request that fell behind, so that the builder doesn't have to. Returns whether that
+// was done. The new commit has to pass the checks like any other.
+async function bringUpToDate(config, gh, pr) {
+  // An older pull request has no public text saved. Screenshots would show the state before.
+  if (pr.keepCommits || !pr.publicText || (config.uiPaths.length && changesUi(config, changedFiles(config, pr.start, pr.sha)))) return false;
+  const updated = updatedCommit(config, pr, pr.sha);
+  if (!updated) return false;
+  const note = { branch: `task/${pr.thread}`, title: pr.title, publicText: pr.publicText };
+  // An earlier update may have arrived although its push ended with an error. On top of it, this one fits both ways.
+  if (pr.updating) mustGit(config.repo, ['update-ref', publishedRef(note), pr.updating.sha]);
+  const at = mustGit(config.repo, ['log', '-1', '--format=%cI', updated.sha]);
+  const sha = reviewedCommit(config, note, updated.sha, { start: updated.start, at });
+  if (!sha) return false;
+  // Noted before the push, so that the commit is known as our own, also when the round ends right after it.
+  save(config, { ...pr, pushed: [...new Set([...(pr.pushed ?? []), sha])], updating: { sha, start: updated.start, main: updated.start } });
+  await push(config, gh, note, sha);
+  return true;
+}
+
+// Once GitHub shows the updated commit, it is the one to check and merge.
+async function adoptUpdate(config, { updating, ...pr }) {
+  // Its push may have ended with an error, and a later version has to build on what is public.
+  mustGit(config.repo, ['update-ref', publishedRef({ branch: `task/${pr.thread}` }), updating.sha]);
+  if (config.reviewerTokenFile) {
+    const reviewer = github(config, config.reviewerTokenFile);
+    await reviewer.rest('POST', `/pulls/${pr.number}/reviews`, { commit_id: updating.sha, event: 'APPROVE', body: APPROVED_UPDATE });
+  }
+  return save(config, { ...pr, ...updating, late: 0 });
+}
+
 async function follow(config, gh, pr) {
   const now = await gh.rest('GET', `/pulls/${pr.number}`);
+  if (pr.updating?.sha === now.head.sha) pr = await adoptUpdate(config, pr);
   if (now.merged || now.state === 'closed') {
     let [subject, body, outcome] = now.merged ? ['Merged', now.html_url, 'merged'] : ['Closed without merging', now.html_url, 'closed'];
     // "merged" says that nothing is left, so it must not be used while a person has something to do.
@@ -518,15 +572,18 @@ async function follow(config, gh, pr) {
   }
   // The rules of the repository decide too. The names above make sure that a missing rule doesn't mean no tests.
   const green = runs.some((run) => run.conclusion === 'success') && runs.every((run) => ['success', 'skipped', 'neutral'].includes(run.conclusion));
-  if (!green || now.mergeable_state !== 'clean') return waits;
+  // "behind" is a branch that the rules want up to date before the merge.
+  const behind = now.mergeable_state === 'behind';
+  if (!green || (now.mergeable_state !== 'clean' && !behind)) return waits;
   await fetchBase(config);
-  if (isOutdated(config, pr.sha, pr)) {
+  if (pr.private && !(await askVisibility(gh))) {
+    return sendToBuilder(['The change was reviewed for a private repository, and the repository is public now. Take out what is internal and hand it over again for a new review, also when there is nothing to take out.']);
+  }
+  if (behind || isOutdated(config, pr.sha, pr)) {
+    if (await bringUpToDate(config, gh, pr)) return `pull request ${pr.number} was brought up to date with ${config.base}`;
     askForUpdate(config, pr);
     sentBack();
     return '';
-  }
-  if (pr.private && !(await askVisibility(gh))) {
-    return sendToBuilder(['The change was reviewed for a private repository, and the repository is public now. Take out what is internal and hand it over again for a new review, also when there is nothing to take out.']);
   }
   try {
     await gh.rest('PUT', `/pulls/${pr.number}/merge`, { sha: pr.sha, merge_method: pr.keepCommits ? 'merge' : 'squash', commit_title: `${pr.title} (#${pr.number})`, commit_message: pr.body });

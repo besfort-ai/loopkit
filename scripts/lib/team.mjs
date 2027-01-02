@@ -49,7 +49,8 @@ export function readTeam(config, path) {
   for (const [list, key] of [['builders', 'outbox'], ['reviewers', 'verdicts']]) {
     const ok = Array.isArray(config[list]) && config[list].length > 0 && config[list].every((one) => NAME.test(one?.agent) && one[key] && typeof one[key] === 'string');
     if (!ok) throw new Error(`${list} has to be a list like [{ "agent": "second", "${key}": "/srv/second/${key}" }]`);
-    config[list] = config[list].map((one) => ({ agent: one.agent, [key]: resolve(dirname(path), one[key]) }));
+    if (config[list].some((one) => ![undefined, true, false].includes(one.fallback))) throw new Error(`fallback in ${list} has to be true or false`);
+    config[list] = config[list].map((one) => ({ agent: one.agent, [key]: resolve(dirname(path), one[key]), ...(one.fallback && { fallback: true }) }));
     for (const field of ['agent', key]) {
       if (new Set(config[list].map((one) => one[field])).size !== config[list].length) throw new Error(`${list} names an agent or a folder twice`);
     }
@@ -73,6 +74,8 @@ function readCard(dir, agent) {
     away: !(Math.abs(Date.now() - Date.parse(card?.at)) < AWAY) || card.agent !== agent || Boolean(card.waits),
     limitedUntil: future(card?.limitedUntil),
     busy: card?.busy === true,
+    // What a reviewer reads right now. Missing with an older version, which doesn't say.
+    reviewing: card?.reviewing,
     weekLeft: typeof left === 'number' && left >= 0 && left <= 100 ? left : null,
     wants: card?.wants,
   };
@@ -84,11 +87,14 @@ function sayOnce(text) {
   said.add(text);
 }
 
-// "cards" are in the order of the settings. First who has nothing to do, then who has the most left in the week.
+// "cards" are in the order of the settings. First who has nothing to do, then who is no fallback, then who has the
+// most left in the week.
 export function choose(cards) {
   const free = cards.filter((card) => !card.away && !card.limitedUntil);
   const idle = free.filter((card) => !card.busy);
-  const group = idle.length ? idle : free;
+  const available = idle.length ? idle : free;
+  const preferred = available.filter((card) => !card.fallback);
+  const group = preferred.length ? preferred : available;
   if (group.length > 1 && group.some((card) => card.weekLeft === null)) {
     sayOnce('what is left of the week is not known for every agent, so the order in the settings counts');
     return group[0];
@@ -184,8 +190,8 @@ export function teamRound(config, isHandled) {
   const takeovers = Object.fromEntries(Object.entries(old.takeovers ?? {}).filter(([id]) => isOpen(id)));
   const reviews = Object.fromEntries(Object.entries(old.reviews ?? {}).filter(([id, turn]) => !isHandled(id) && existsSync(join(turn.outbox, `${id}.json`))));
   const told = (old.told ?? []).filter((id) => !isHandled(id));
-  const builders = config.builders.map(({ agent, outbox }) => readCard(outbox, agent));
-  const reviewers = config.reviewers.map(({ agent, verdicts }) => readCard(verdicts, agent));
+  const builders = config.builders.map(({ agent, outbox, fallback }) => ({ ...readCard(outbox, agent), fallback }));
+  const reviewers = config.reviewers.map(({ agent, verdicts, fallback }) => ({ ...readCard(verdicts, agent), fallback }));
   const folders = Object.fromEntries(config.reviewers.map(({ agent, verdicts }) => [agent, verdicts]));
   const save = () => writeAtomic(path, JSON.stringify({ reviewers: folders, reviews, told, build, takeovers }, null, 2) + '\n');
   save();
@@ -203,8 +209,11 @@ export function teamRound(config, isHandled) {
       build = null;
       const open = names.length > 1 ? openBuilds(messages, config.builder) : [];
       for (const msg of open) {
-        const chosen = choose(builders.filter((card) => card.wants === msg.id && canBuild(msg, card)));
+        const able = builders.filter((card) => canBuild(msg, card));
+        const chosen = choose(able.filter((card) => card.wants === msg.id));
         if (!chosen) continue;
+        // The agents ask one after the other. So a fallback that was first waits for one that is free and has yet to ask.
+        if (chosen.fallback && able.some((card) => !card.fallback && !card.away && !card.limitedUntil && !card.busy)) continue;
         build = { id: msg.id, agent: chosen.agent };
         if (isReleased(msg)) {
           const { agent: last, releases } = msg.receipt;
@@ -264,6 +273,15 @@ export function teamRound(config, isHandled) {
         if (card !== last) {
           prior.push(last.agent);
           console.log(`${new Date().toISOString()} ${note.id} ${card.agent} takes the review over from ${last.agent}`);
+        }
+      }
+      // A review that its reviewer hasn't begun, because it is busy or gone, doesn't wait while another one is free.
+      const notBegun = card && !hasVerdict(folders[card.agent]) && (card.away || (card.busy && card.reviewing !== undefined && card.reviewing !== note.id));
+      if (notBegun) {
+        const free = pick(allowed.filter((one) => one !== card));
+        if (free && !free.busy && !hasOther(free)) {
+          console.log(`${new Date().toISOString()} ${note.id} ${free.agent} takes the review over from ${card.agent}, which is ${card.away ? 'away' : 'busy'}`);
+          card = free;
         }
       }
       if (!card || turn.agent !== card.agent || turn.digest !== digest) {

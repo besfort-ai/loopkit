@@ -31,7 +31,7 @@ const showCommits = (config, commits) => mustGit(config.repo, ['log', '--format=
 
 // Returns the files of the worktree as a tree. It uses a copy of the index, because adding a file there marks its
 // conflict as solved, and this agent goes on here when the work can't be given away.
-function filesOf(tree) {
+export function filesOf(tree) {
   const index = gitPath(tree, 'index');
   const env = { GIT_INDEX_FILE: `${index}.saved` };
   try {
