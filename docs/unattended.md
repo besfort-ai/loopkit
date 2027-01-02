@@ -130,6 +130,37 @@ Examples that count the tests that passed, so that skipped ones don't help:
   }
   ```
 
+### Proof from a browser
+
+A change to a web page can pass every test and still be broken in a browser. With `uiPaths`, such a change is published only with proof from a real one:
+
+```json
+"uiPaths": ["web", "templates", "routes", "*.css"]
+```
+
+The entries are names or patterns as in [`askPaths`](#leave-the-merge-to-a-person), and they count in every folder. Put the same list into the settings of `loop-run`, `loop-review` and `loop-publish`. Without it nothing changes.
+
+When a file of the branch fits, `loop-run` gives the checks an empty folder in `LOOP_PROOF_DIR`. For any other change the variable is not set, so a check can leave out the browser:
+
+```sh
+[ -z "$LOOP_PROOF_DIR" ] || node scripts/browser-proof.mjs
+```
+
+That script is yours, as only you know how to start your application. It opens the changed screens, for example with Playwright in headless Chromium, and writes into the folder:
+
+- screenshots as PNG files, at least one 1440 and one 390 pixels wide, and no other widths. They are at most 16384 pixels high and have no transparency, which is how Playwright writes them from Chromium. Names are lower case, such as `settings-mobile.png`. There can be 12, each of 5 MB at most.
+- `report.json` with every console error and every response with status 400 or above: `{ "consoleErrors": [], "failedRequests": [] }`. Both lists have to be empty.
+
+Nothing else may be in the folder. It is deleted after the checks, also when they fail.
+
+Without that the check counts as failed, and the builder hears why. `loop-review` and `loop-publish` look at the proof again and refuse a change without it. The reviewer also looks at the screenshots. `loop-publish` pushes them to a branch `loop-proof/...` of their own and shows them in the pull request, so in a public repository they are public. Keep these branches, or the pictures are gone. Test data in the screenshots has to be fit for that.
+
+Only the pixels go out: every program writes the picture anew, without text or other data that the file holds besides it. The names of the screenshots are searched for secrets and for `forbidden`, as the change is.
+
+The token of `loop-publish` and the rules for branches have to allow it to create `loop-proof/*`. Otherwise every round fails at the first change to the user interface. These branches add up to 60 MB for each published version, and they stay. `loop-run` leaves them out when it fetches the other branches, but any other full clone of the repository gets them.
+
+The proof comes from code that runs on the branch. A script in the repository can be changed by the change it tests, so the reviewer is the one to notice that. A script outside of it can't.
+
 ### Sign-off
 
 Some repositories ask for a `Signed-off-by` line on every commit. Set `"signoff": true` in the settings of `loop-run`, and it adds the line to every commit it makes on the branch of a task:

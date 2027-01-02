@@ -7,7 +7,7 @@
 // checks, so "tests pass" is never a claim of the model. Finished work leaves as a git bundle in the
 // outbox. The runner holds no key that can push: publishing belongs to another program under
 // another OS user, so nothing the model does here can reach that key.
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs, stripVTControlCharacters } from 'node:util';
 import { showProgram, whileRunning } from './lib/account.mjs';
@@ -20,8 +20,9 @@ import { isDiskFull, lowDisk, wrote } from './lib/disk.mjs';
 import { ID, hasSecret, writeAtomic } from './lib/files.mjs';
 import { asksToKeepCommits } from './lib/keep-commits.mjs';
 import { branchCleaner } from './lib/old-branches.mjs';
-import { changedLineCount, linesBetween } from './lib/outbox.mjs';
+import { changedLineCount, changesUi, checkUiPaths, linesBetween } from './lib/outbox.mjs';
 import { DIFF, Unavailable, baseRef, cleanEnv, fence, findForbidden, fitReport, git, loadConfig, mail, mustGit, mustNetworkGit, networkGit, oneLine, run, signoffArgs, sleep, stopOnSignal } from './lib/proc.mjs';
+import { proofNote, proofProblem, readProof, shotNames } from './lib/proof.mjs';
 import { MAX_PUBLIC_TEXT, textProblem } from './lib/public-text.mjs';
 import { byUrgency, givenBuild, wantedBuild, writeCard } from './lib/team.mjs';
 import { MAX_TAKEOVERS, checkMinutes, isLong, loadWork, saveWork } from './lib/takeover.mjs';
@@ -55,6 +56,7 @@ const DEFAULTS = {
   stopSeconds: 10,
   minFreeGb: 2,
   signoff: false,
+  uiPaths: [],
 };
 const REQUIRED = ['agent', 'mail', 'repo', 'work', 'outbox', 'reportTo'];
 // The note in the outbox holds 64 KB at most.
@@ -85,9 +87,10 @@ function refusedText(result) {
   return fullText({ ...result, publicText: shorten(result.publicText, MAX_PUBLIC_TEXT) });
 }
 
-// Brings every branch, so that a task can begin from one without network or sign-in. Returns what went wrong.
+// Brings every branch, so that a task can begin from one without network or sign-in. Only those with the
+// screenshots of loop-publish stay away: no task needs them, and they become more and more. Returns what went wrong.
 async function fetchBranches(config) {
-  const res = await networkGit(config, config.repo,['fetch', '--quiet', '--no-tags', '--prune', 'origin', '+refs/heads/*:refs/remotes/origin/*']);
+  const res = await networkGit(config, config.repo,['fetch', '--quiet', '--no-tags', '--prune', 'origin', '+refs/heads/*:refs/remotes/origin/*', '^refs/heads/loop-proof/*']);
   return res.ok ? '' : `could not fetch the other branches: ${oneLine(res.err)}`;
 }
 
@@ -117,7 +120,13 @@ async function prepareWorktree(config, thread, warn) {
   return { path, branch, note: `This branch already holds earlier work on this task.${conflict}` };
 }
 
+// Where the checks of a task leave proof from a browser. It is next to the worktree, not in it.
+const proofFolder = (tree) => `${tree.path}.proof`;
+const dropProof = (tree) => rmSync(proofFolder(tree), { recursive: true, force: true });
+
 function dropWorktree(config, tree) {
+  // Still there when the runner was cut off during the checks.
+  dropProof(tree);
   // Not with "git worktree remove": Ctrl+C would end that in the middle, and the next start would take the
   // missing files for work. Under its new name nobody takes it for work, whatever ends this program meanwhile.
   const old = `${tree.path}.old`;
@@ -214,19 +223,42 @@ async function runChecks(config, tree, thread, state, result, round = 1) {
   // What an earlier check left is out of date now.
   rmSync(checkLog(config, thread), { force: true });
   delete state.logNote;
-  for (const check of config.checks) {
-    const res = await run(check.run, [], { cwd, env: cleanEnv(), minutes: config.checkMinutes, shell: true });
-    // Without colour codes, which also could hide a secret from the check for one.
-    const output = stripVTControlCharacters(res.output);
-    let why = '';
-    if (res.code !== 0) why = res.timedOut ? `no result after ${config.checkMinutes} minutes` : `exit ${res.code}`;
-    else why = unmet(check, output);
-    if (why) {
-      // The words alone are not enough, or a test could print them and be run forever.
-      const full = /no space left on device/i.test(output) && lowDisk(config);
-      if (full) throw new DiskFull(full);
-      return noteFailure(config, thread, state, check.run, why, output);
+  // Only a change to the user interface gets a folder for proof, so that the checks can leave out the browser
+  // for every other one.
+  const names = mustGit(cwd, [...DIFF, '--cached', '--name-only', '--no-renames', '-z', '--merge-base', baseRef(config)]).split('\0').filter(Boolean);
+  const proofDir = changesUi(config, names) ? proofFolder(tree) : '';
+  delete tree.proof;
+  dropProof(tree);
+  try {
+    if (proofDir) mkdirSync(proofDir);
+    const env = cleanEnv(proofDir ? { LOOP_PROOF_DIR: proofDir } : {});
+    for (const check of config.checks) {
+      const res = await run(check.run, [], { cwd, env, minutes: config.checkMinutes, shell: true });
+      // Without colour codes, which also could hide a secret from the check for one.
+      const output = stripVTControlCharacters(res.output);
+      let why = '';
+      if (res.code !== 0) why = res.timedOut ? `no result after ${config.checkMinutes} minutes` : `exit ${res.code}`;
+      else why = unmet(check, output);
+      if (why) {
+        // The words alone are not enough, or a test could print them and be run forever.
+        const full = /no space left on device/i.test(output) && lowDisk(config);
+        if (full) throw new DiskFull(full);
+        return noteFailure(config, thread, state, check.run, why, output);
+      }
     }
+    if (proofDir) {
+      const proof = readProof(proofDir);
+      const problem = proofProblem(proof);
+      if (problem) return `The change touches the user interface, so the checks have to show it in a real browser, and ${problem}. They get the folder for screenshots and report.json in LOOP_PROOF_DIR.`;
+      const shots = shotNames(proof);
+      if (hasSecret(shots)) return 'The name of a screenshot looks like it holds a secret.';
+      const internal = findForbidden(config.forbidden, { shots });
+      if (internal) return `Internal notes must not be in the names of the screenshots, which the pull request shows. Found: ${internal}`;
+      tree.proof = proof;
+    }
+  } finally {
+    // On every way out, because the screenshots can show private data and take up space.
+    dropProof(tree);
   }
   // Reject oversized diffs before handing over to outbox, so the builder trims within its own attempt.
   if (!unchanged && config.maxDiffLines > 0) {
@@ -254,6 +286,7 @@ function handOver(config, msg, tree, result, keepCommits, passedChecks = []) {
   const bundle = join(config.outbox, `${msg.id}.bundle`);
   mustGit(tree.path, ['bundle', 'create', '--quiet', `${bundle}.tmp`, range]);
   renameSync(`${bundle}.tmp`, bundle);
+  for (const { name, data } of tree.proof?.shots ?? []) writeFileSync(join(config.outbox, `${msg.id}.${name}`), data);
   // The publisher looks for the .json, so it is written last.
   const { title, workNotes, forPerson } = result;
   const note = {
@@ -267,6 +300,7 @@ function handOver(config, msg, tree, result, keepCommits, passedChecks = []) {
     forPerson,
     ...(keepCommits && { keepCommits }),
     ...(checkSummary && { checkSummary }),
+    ...(tree.proof && { proof: proofNote(tree.proof) }),
   };
   writeAtomic(join(config.outbox, `${msg.id}.json`), JSON.stringify(note, null, 2) + '\n');
   return '';
@@ -682,6 +716,7 @@ async function main() {
   if (!(typeof config.minFreeGb === 'number' && config.minFreeGb >= 0)) throw new Error('minFreeGb must be a number of 0 or more');
   checkMinutes(config);
   config.checks = parseChecks(config.checks);
+  checkUiPaths(config, resolve(values.config));
   if (typeof config.signoff !== 'boolean') throw new Error('signoff must be true or false');
   const days = config.keepBranchesDays;
   if (days !== undefined && !(Number.isInteger(days) && days > 0)) throw new Error('keepBranchesDays must be a whole number above 0, for example 30');

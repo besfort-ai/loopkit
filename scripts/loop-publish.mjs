@@ -18,7 +18,7 @@ import { beat } from './lib/beat.mjs';
 import { hasSecret, writeAtomic } from './lib/files.mjs';
 import { github } from './lib/github.mjs';
 import { asksToKeepCommits, inspectCommits, mergeCommitProblem, mergedProblem } from './lib/keep-commits.mjs';
-import { OUTBOX_DEFAULTS, changedFiles, cleanName, collect, fetchBase, inspect, isOutdated, mainChanged, matchesPath, meetingPoint, readRegular, unpack } from './lib/outbox.mjs';
+import { OUTBOX_DEFAULTS, changedFiles, changesUi, checkUiPaths, cleanName, collect, fetchBase, inspect, isOutdated, mainChanged, matchesPath, meetingPoint, readRegular, uiProblem, unpack } from './lib/outbox.mjs';
 import { baseRef, fitReport, git, loadConfig, mail, mustGit, mustNetworkGit, oneLine, sleep, stopOnSignal, tail } from './lib/proc.mjs';
 import { findWorkNotes, textProblem } from './lib/public-text.mjs';
 import { readTeam, teamPath, teamRound } from './lib/team.mjs';
@@ -150,6 +150,17 @@ function reviewedCommit(config, note, sha, { start, at }) {
   return meetingPoint(config, commit) === start ? commit : '';
 }
 
+// The screenshots go out in a commit of their own, on a branch of their own, so that they are never part of the
+// change. Returns what the pull request shows. The branch is named after the commit, so nothing is pushed over.
+async function publishProof(config, gh, note, at) {
+  const entries = note.proof.shots.map(({ name, data }) => `100644 blob ${mustGit(config.repo, ['hash-object', '-w', '--stdin'], {}, data)}\t${name}\n`);
+  const tree = mustGit(config.repo, ['mktree'], {}, entries.join(''));
+  const commit = mustGit(config.repo, ['-c', 'user.useConfigOnly=true', 'commit-tree', tree, '-m', `Screenshots for ${note.branch}`], { GIT_AUTHOR_DATE: at, GIT_COMMITTER_DATE: at });
+  await mustNetworkGit(config, config.repo, ['push', '--quiet', remote(config), `${commit}:refs/heads/loop-proof/${note.id}-${commit.slice(0, 12)}`], gh.gitEnv());
+  const images = note.proof.shots.map(({ name }) => `![${name}](https://github.com/${config.slug}/blob/${commit}/${name}?raw=true)`);
+  return `## Checked in a browser\n\n0 console errors, 0 responses with status 400 or above.\n\n${images.join('\n\n')}`;
+}
+
 // "again" collects the digests of the changes that need a new review, and "waiting" what each of them waits for.
 // "from" is the builder and its outbox. "round" says who reviews, when several agents may.
 async function publish(config, gh, file, from, { again, waiting, round }) {
@@ -164,6 +175,11 @@ async function publish(config, gh, file, from, { again, waiting, round }) {
       return 'refused';
     }
     // Before the verdict counts, so that a yes can't let work notes through.
+    const unproven = uiProblem(config, note, work);
+    if (unproven) {
+      tell(config, builder, 'task', note.id, `Fix: ${note.title}`, `The change is not published because ${unproven}. Nothing new is public. Hand it over again on the same branch.`);
+      return 'sent back';
+    }
     const unfit = textProblem(note);
     if (unfit) {
       tell(config, builder, 'task', note.id, `Fix: ${note.title}`, `The change is not published because ${unfit}. Nothing new is public. Hand it over again on the same branch, with a title and a public text for the commit and the pull request. Everything else belongs in the work notes.`);
@@ -243,8 +259,11 @@ async function publish(config, gh, file, from, { again, waiting, round }) {
       return '';
     }
     const text = { title: note.title, body: `${forPerson && `${forPerson}\n\n`}${note.publicText}\n\n---\nWritten and reviewed by automated agents.` };
+    const isUi = config.uiPaths.length && changesUi(config, changedFiles(config, verdict.start, sha));
+    // The screenshots are for the pull request alone, not for the message of the merge.
+    const shown = isUi ? { ...text, body: `${text.body}\n\n${await publishProof(config, gh, note, verdict.at)}` } : text;
     // The text first: if GitHub fails here, nothing is half done.
-    if (open) await gh.rest('PATCH', `/pulls/${open.number}`, text);
+    if (open) await gh.rest('PATCH', `/pulls/${open.number}`, shown);
     // Before the push, so that its commit is known as our own, also when the round fails before the end.
     const known = open && saved.number === open.number && { ...saved, pushed };
     if (known) save(config, known);
@@ -252,7 +271,7 @@ async function publish(config, gh, file, from, { again, waiting, round }) {
     mustGit(config.repo, ['update-ref', publishedRef(note), sha]);
     // This version is public now, also when the round fails before the end, so the report has to hold its notes.
     if (known) save(config, { ...known, workNotes: note.workNotes });
-    const { number } = open ?? (await gh.rest('POST', '/pulls', { ...text, head: note.branch, base: config.base }));
+    const { number } = open ?? (await gh.rest('POST', '/pulls', { ...shown, head: note.branch, base: config.base }));
     if (config.reviewerTokenFile) {
       const reviewer = github(config, config.reviewerTokenFile);
       // A reviewer that has read private texts can repeat them in its own words, so then its text stays here.
@@ -583,6 +602,7 @@ async function main() {
   if (!values.config) throw new Error('usage: loop-publish --config loop.publish.json [--once]');
   const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['mail', 'outbox', 'verdicts', 'repo', 'state', 'tokenFile', 'reviewerTokenFile', 'visibilityFile'] });
   if (!config.builder && !config.builders) throw new Error(`${resolve(values.config)} lacks builder`);
+  checkUiPaths(config, resolve(values.config));
   readTeam(config, resolve(values.config));
   const names = config.requiredChecks;
   if (!Array.isArray(names) || !names.every((name) => typeof name === 'string' && name.trim())) {

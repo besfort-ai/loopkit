@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { fakePng } from './fake-png.mjs';
 import { hangingGit } from './hanging-git.mjs';
 import { killLeftovers } from './leftovers.mjs';
 
@@ -2247,4 +2248,94 @@ test('a check with a bad pattern stops the start with a clear message', (t) => {
   assert.equal(res.status, 1);
   assert.match(res.stderr, /loop-run: check 1 of checks: "expect" is not a valid pattern/);
   assert.equal(s.calls().length, 0);
+});
+
+test('a change to the user interface leaves only with proof from a browser', (t) => {
+  const page = { write: { 'new.txt': 'hi\n', 'page.html': '<p>hi</p>\n' }, out: done() };
+  // The check leaves proof from its second run on, as a check that drives a browser would.
+  const check = 'test -f "$HOME/ran" && cp "$HOME"/proof/* "$LOOP_PROOF_DIR"; touch "$HOME/ran"';
+  const s = setup(t, [page, page], { uiPaths: ['*.html'], checks: [check] });
+  mkdirSync(join(s.dir, 'proof'));
+  writeFileSync(join(s.dir, 'proof', 'report.json'), JSON.stringify({ consoleErrors: [], failedRequests: [] }));
+  writeFileSync(join(s.dir, 'proof', 'desktop.png'), fakePng(1440));
+  writeFileSync(join(s.dir, 'proof', 'mobile.png'), fakePng(390));
+  const { id: task } = s.send();
+  const res = s.run();
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(s.calls()[1].prompt, /LOOP_PROOF_DIR/);
+  const note = JSON.parse(readFileSync(join(s.dir, 'outbox', `${task}.json`), 'utf8'));
+  assert.deepEqual(note.proof.shots.map((shot) => shot.name), ['desktop.png', 'mobile.png']);
+  assert.deepEqual(readFileSync(join(s.dir, 'outbox', `${task}.mobile.png`)), fakePng(390));
+  assert.deepEqual(readdirSync(join(s.dir, 'work')), []);
+});
+
+test('a change outside the user interface is not asked for proof', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: done() }], { uiPaths: ['*.html'], checks: ['test -z "$LOOP_PROOF_DIR"'] });
+  s.send();
+  s.run();
+  assert.equal(s.reports()[0].outcome, 'built');
+});
+
+// A check that copies what leaveProof() has put there.
+const PROVES = 'cp "$HOME"/proof/* "$LOOP_PROOF_DIR" && touch "$HOME/proved"';
+function leaveProof(s, names = { 'desktop.png': 1440, 'mobile.png': 390 }) {
+  mkdirSync(join(s.dir, 'proof'));
+  writeFileSync(join(s.dir, 'proof', 'report.json'), JSON.stringify({ consoleErrors: [], failedRequests: [] }));
+  for (const [name, width] of Object.entries(names)) writeFileSync(join(s.dir, 'proof', name), fakePng(width));
+}
+const proofFolders = (s) => readdirSync(join(s.dir, 'work')).filter((name) => name.includes('.proof'));
+
+for (const [what, end, checkMinutes] of [['fails', 'exit 1', 1], ['gives no result in time', 'sleep 30', 0.02]]) {
+  test(`the proof of a check that ${what} is gone when the task is parked`, (t) => {
+    const page = { write: { 'page.html': '<p>hi</p>\n' }, out: done() };
+    const s = setup(t, [page, page, page], { uiPaths: ['*.html'], checks: [`${PROVES}; ${end}`], checkMinutes });
+    leaveProof(s);
+    s.send();
+    s.run();
+    assert.ok(existsSync(join(s.dir, 'proved')), 'the check wrote proof');
+    assert.equal(s.relay().parked, 1);
+    assert.deepEqual(proofFolders(s), []);
+  });
+}
+
+test('proof that a cut off run left is gone at the end of the task, also without a change to the user interface', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: done() }], { uiPaths: ['*.html'] });
+  const { id: task } = s.send();
+  mkdirSync(join(s.dir, 'work', `${task}.proof`), { recursive: true });
+  writeFileSync(join(s.dir, 'work', `${task}.proof`, 'mobile.png'), fakePng(390));
+  s.run();
+  assert.equal(s.reports()[0].outcome, 'built');
+  assert.deepEqual(proofFolders(s), []);
+});
+
+test('the builder hears of a name of a screenshot that must not become public', (t) => {
+  for (const [name, why] of [['proj-7.png', /names of the screenshots.* Found: proj-7/], [`ghp_${'a'.repeat(36)}.png`, /name of a screenshot looks like it holds a secret/]]) {
+    const page = { write: { 'page.html': '<p>hi</p>\n' }, out: done() };
+    const s = setup(t, [page, page], { uiPaths: ['*.html'], checks: [PROVES], forbidden: ['\\bPROJ-\\d+\\b'], maxAttempts: 2 });
+    leaveProof(s, { 'desktop.png': 1440, 'mobile.png': 390, [name]: 390 });
+    s.send();
+    s.run();
+    assert.match(s.calls()[1].prompt, why);
+    assert.ok(!existsSync(join(s.dir, 'outbox')));
+  }
+});
+
+test('uiPaths that can not be meant stop the start with a clear message', (t) => {
+  for (const uiPaths of ['web', [1], [''], ['/'], null]) {
+    const s = setup(t, [], { uiPaths });
+    const res = s.run();
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /uiPaths in .* has to be a list of names/);
+  }
+});
+
+test('the branches with screenshots are not fetched', (t) => {
+  const s = setup(t, [{ write: { 'new.txt': 'hi\n' }, out: done() }]);
+  for (const name of ['loop-proof/one', 'other']) s.git(join(s.dir, 'origin'), 'branch', name);
+  s.send();
+  const res = s.run();
+  assert.equal(res.status, 0, res.stderr);
+  const fetched = s.git(join(s.dir, 'repo'), 'for-each-ref', '--format=%(refname)', 'refs/remotes/origin');
+  assert.match(fetched, /origin\/other/);
+  assert.doesNotMatch(fetched, /loop-proof/);
 });

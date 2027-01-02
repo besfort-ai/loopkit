@@ -6,8 +6,8 @@
 // Run it as its own OS user, the only one that can write to the folder with the verdicts, so the agent
 // that wrote the code can't approve it. A verdict holds the digest of exactly what was reviewed.
 // loop-publish refuses everything else. The reviewer needs no key for GitHub.
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { whileRunning } from './lib/account.mjs';
 import { beat } from './lib/beat.mjs';
@@ -15,7 +15,7 @@ import { askClaude } from './lib/claude.mjs';
 import { LIMIT_SUBJECT, dayBudget, limitMessage } from './lib/day-budget.mjs';
 import { hasSecret, writeAtomic } from './lib/files.mjs';
 import { inspectCommits, newCommits, newMerges, readCommit } from './lib/keep-commits.mjs';
-import { OUTBOX_DEFAULTS, changedLineCount, collect, inspect, linesBetween, meetingPoint, readRegular, unpack } from './lib/outbox.mjs';
+import { OUTBOX_DEFAULTS, changedFiles, changedLineCount, changesUi, checkUiPaths, collect, inspect, linesBetween, meetingPoint, readRegular, uiProblem, unpack } from './lib/outbox.mjs';
 import { DIFF, baseRef, fence, findForbidden, git, loadConfig, mail, mustGit, sleep, stopOnSignal } from './lib/proc.mjs';
 import { textProblem } from './lib/public-text.mjs';
 import { ownTurns, writeCard } from './lib/team.mjs';
@@ -68,7 +68,7 @@ const VERDICT_SCHEMA = {
 // "isPrivate" comes from GitHub by way of the publisher, never from the change.
 // "commits" are those that go out as they are, and "byHand" what was changed by hand in merges. "unshown" holds
 // the ids of merges for which git can't show that.
-function buildPrompt(config, note, diff, isPrivate, commits, { byHand, unshown }) {
+function buildPrompt(config, note, diff, isPrivate, commits, { byHand, unshown }, shots) {
   const { code, wrap } = fence();
   return [
     `Review a change for a ${isPrivate ? 'private' : 'public'} repository. Another agent wrote it and no person will read it before it is published and merged, so you are the last check. The changed files are in the current folder.`,
@@ -111,6 +111,9 @@ function buildPrompt(config, note, diff, isPrivate, commits, { byHand, unshown }
       ? `The builder's runner reported that its configured checks passed before handing over this change. This does not replace your review, and is only context so you know whether the suite ran.`
       : '',
     note.checkSummary ? wrap('builder-checks', note.checkSummary) : '',
+    shots
+      ? `The change touches the user interface. Screenshots of a run in a real browser are these files: ${shots.join(', ')}. Open each one with Read. Refuse when they don't show the changed screens on desktop and on mobile, or show a broken layout or an error${isPrivate ? ' or a secret' : ', a secret or anything else that must not become public'}.`
+      : '',
     wrap('diff', diff),
     ...commits.map(({ commit, text, isMerge, diff: own }) => wrap('commit', isMerge ? `${text}\n\n(a merge)` : `${text}\n\n${own}`, ` id="${commit}"`)),
     ...byHand.map(({ commit, diff: own }) => wrap('solved-by-hand', own, ` commit="${commit}"`)),
@@ -185,7 +188,7 @@ async function review(config, day, note, bundle, isPrivate, turn, took) {
   const main = mustGit(config.repo, ['rev-parse', '--verify', baseRef(config)]);
   const problem = inspect(config, note, sha);
   // The text first costs nothing: a review of a text that can't be published would be paid for twice.
-  const unfit = problem || (note.keepCommits && inspectCommits(config, sha)) || textProblem(note);
+  const unfit = problem || (note.keepCommits && inspectCommits(config, sha)) || uiProblem(config, note, sha) || textProblem(note);
   if (unfit) return { approve: false, text: `The change can't be published because ${unfit}.` };
   const start = meetingPoint(config, sha);
   const diff = mustGit(config.repo, [...DIFF, start, sha, '--']);
@@ -223,9 +226,18 @@ async function review(config, day, note, bundle, isPrivate, turn, took) {
     const { model, effort } = chooseReviewModel(config, sha, start, lines, note.keepCommits);
     took.attempts += 1;
     took.model = model;
+    // In a folder of its own, so that no file of the change is in its place. It goes with the tree.
+    let shots;
+    if (config.uiPaths.length && changesUi(config, changedFiles(config, start, sha))) {
+      const folder = mkdtempSync(join(tree, '.loop-proof-'));
+      shots = note.proof.shots.map(({ name, data }) => {
+        writeFileSync(join(folder, name), data);
+        return join(basename(folder), name);
+      });
+    }
     const result = await whileRunning(() => askClaude(config, {
       cwd: tree,
-      prompt: buildPrompt(config, note, diff, isPrivate, commits, merges),
+      prompt: buildPrompt(config, note, diff, isPrivate, commits, merges, shots),
       budget: granted,
       spent: (usd, isKnown) => {
         took.costUsd += usd;
@@ -327,6 +339,7 @@ async function main() {
   const { values } = parseArgs({ options: { config: { type: 'string' }, once: { type: 'boolean' } } });
   if (!values.config) throw new Error('usage: loop-review --config loop.review.json [--once]');
   const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['outbox', 'verdicts', 'repo', 'work', 'mail', 'visibilityFile'] });
+  checkUiPaths(config, resolve(values.config));
   mkdirSync(config.work, { recursive: true });
   stopOnSignal(config);
   const day = dayBudget(config, join(config.work, 'day-costs.review.json'));

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,6 +8,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import test from 'node:test';
+import { fakePng, pngChunk } from './fake-png.mjs';
 import { hangingGit } from './hanging-git.mjs';
 import { killLeftovers } from './leftovers.mjs';
 
@@ -137,7 +139,7 @@ async function setup(t, extra = {}, body = 'Do it.') {
   const { id } = mail(['send', '--as', 'lead', '--to', 'relay', '--type', 'task', '--subject', 'Work'], body);
 
   // What loop-run leaves behind.
-  const handOver = (files, { note = id, title = 'Change the app', message = 'Change the app', publicText = 'It does the thing.', workNotes = '', forPerson, keepCommits = body.split('\n').includes(LINE) || undefined, thread = id } = {}) => {
+  const handOver = (files, { note = id, title = 'Change the app', message = 'Change the app', publicText = 'It does the thing.', workNotes = '', forPerson, keepCommits = body.split('\n').includes(LINE) || undefined, thread = id, proof } = {}) => {
     const branch = `task/${thread}`;
     if (!git('build', 'branch', '--list', branch)) git('build', 'checkout', '-q', '-b', branch, 'origin/main');
     for (const [file, text] of Object.entries(files)) {
@@ -148,7 +150,13 @@ async function setup(t, extra = {}, body = 'Do it.') {
     git('build', 'commit', '-q', '--allow-empty', '-m', message);
     mkdirSync(at('outbox'), { recursive: true });
     git('build', 'bundle', 'create', '-q', at('outbox', `${note}.bundle`), `origin/main..${branch}`);
-    writeFileSync(at('outbox', `${note}.json`), JSON.stringify({ id: note, thread, title, publicText, workNotes, forPerson, keepCommits }));
+    // The screenshots lie next to the note, which names each one with its digest.
+    const shots = Object.entries(proof?.shots ?? {}).map(([name, shot]) => {
+      const data = Buffer.isBuffer(shot) ? shot : fakePng(shot);
+      writeFileSync(at('outbox', `${note}.${name}`), data);
+      return { name, sha256: createHash('sha256').update(data).digest('hex') };
+    });
+    writeFileSync(at('outbox', `${note}.json`), JSON.stringify({ id: note, thread, title, publicText, workNotes, forPerson, keepCommits, proof: proof && { consoleErrors: [], failedRequests: [], ...proof, shots } }));
   };
   const run = async (name, config, path = process.env.PATH) => {
     const env = { PATH: path, HOME: dir };
@@ -3016,4 +3024,127 @@ test('publish.json with single builder stays backward-compatible and builders wo
   const ok = await s.publish();
   assert.equal(ok.status, 0, ok.stderr);
   assert.equal(s.hub.pulls.length, 1);
+});
+
+const UI = { uiPaths: ['*.html'] };
+const SHOTS = { 'desktop.png': 1440, 'mobile.png': 390 };
+
+test('a change to the user interface without proof from a browser is refused by the reviewer and the publisher', async (t) => {
+  const s = await setup(t, UI);
+  s.handOver({ 'page.html': '<p>hi</p>\n' });
+  s.claude(yes);
+  await s.review();
+  const verdict = JSON.parse(readFileSync(s.at('verdicts', `${s.id}.json`), 'utf8'));
+  assert.equal(verdict.approve, false);
+  assert.match(verdict.text, /no proof from a browser/);
+  // Also a yes that someone else wrote doesn't get it out.
+  writeFileSync(s.at('verdicts', `${s.id}.json`), JSON.stringify({ ...verdict, approve: true }));
+  const res = await s.publish();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.git('origin', 'branch', '--list', 'task/*', 'loop-proof/*'), '');
+  assert.match(s.fixes()[0].body, /no proof from a browser/);
+});
+
+test('proof with errors or without both screenshots is refused', async (t) => {
+  const cases = [
+    [{ shots: SHOTS, consoleErrors: ['TypeError: x is undefined'] }, /errors in the console/],
+    [{ shots: SHOTS, failedRequests: ['404 /app.css'] }, /status 400 or above/],
+    [{ shots: { 'desktop.png': 1440 } }, /no mobile screenshot/],
+    [{ shots: { 'mobile.png': 390 } }, /no desktop screenshot/],
+    [{ shots: { ...SHOTS, 'wide.png': 800 } }, /wide\.png/],
+  ];
+  for (const [proof, why] of cases) {
+    const s = await setup(t, UI);
+    s.handOver({ 'page.html': '<p>hi</p>\n' }, { proof });
+    await s.publish();
+    assert.match(s.fixes()[0]?.body ?? '', why);
+    assert.equal(s.git('origin', 'branch', '--list', 'task/*'), '');
+  }
+});
+
+test('a screenshot that changed after the note was written does not count', async (t) => {
+  const s = await setup(t, UI);
+  s.handOver({ 'page.html': '<p>hi</p>\n' }, { proof: { shots: SHOTS } });
+  writeFileSync(s.at('outbox', `${s.id}.mobile.png`), fakePng(391));
+  await s.publish();
+  assert.match(s.fixes()[0].body, /mobile\.png/);
+});
+
+test('a link in place of a screenshot in the outbox is refused', async (t) => {
+  const s = await setup(t, UI);
+  s.handOver({ 'page.html': '<p>hi</p>\n' }, { proof: { shots: SHOTS } });
+  renameSync(s.at('outbox', `${s.id}.mobile.png`), s.at('private.png'));
+  symlinkSync(s.at('private.png'), s.at('outbox', `${s.id}.mobile.png`));
+  await s.publish();
+  assert.match(s.fixes()[0].body, /mobile\.png/);
+  assert.equal(s.git('origin', 'branch', '--list', 'loop-proof/*'), '');
+});
+
+test('what a screenshot holds besides the picture does not become public', async (t) => {
+  const s = await setup(t, UI);
+  const mobile = fakePng(390, { extra: [pngChunk('tEXt', Buffer.from('Comment\0PROJ-7'))], tail: 'PROJ-8' });
+  const res = await s.good({ 'page.html': '<p>hi</p>\n' }, { proof: { shots: { ...SHOTS, 'mobile.png': mobile } } });
+  assert.equal(res.status, 0, res.stderr);
+  const branch = s.git('origin', 'branch', '--list', '--format=%(refname:short)', 'loop-proof/*');
+  const pushed = execFileSync('git', ['show', `${branch}:mobile.png`], { cwd: s.at('origin') });
+  assert.deepEqual(pushed, fakePng(390));
+});
+
+test('the name of a screenshot is checked for secrets and internal notes like the change itself', async (t) => {
+  for (const [name, why] of [['proj-7.png', /internal notes \(proj-7\)/], [`ghp_${'a'.repeat(36)}.png`, /looks like a secret/]]) {
+    const s = await setup(t, UI);
+    await s.good({ 'page.html': '<p>hi</p>\n' }, { proof: { shots: { ...SHOTS, [name]: 390 } } });
+    const verdict = JSON.parse(readFileSync(s.at('verdicts', `${s.id}.json`), 'utf8'));
+    assert.equal(verdict.approve, false);
+    assert.match(verdict.text, why);
+    assert.match(s.inbox('lead')[0].body, why);
+    assert.equal(s.git('origin', 'branch', '--list', 'task/*', 'loop-proof/*'), '');
+  }
+});
+
+test('uiPaths that can not be meant stop the reviewer and the publisher at the start', async (t) => {
+  for (const uiPaths of ['web', [1], [''], ['/'], null]) {
+    const s = await setup(t, { uiPaths });
+    for (const start of [s.review, s.publish]) {
+      const res = await start();
+      assert.equal(res.status, 1);
+      assert.match(res.stderr, /uiPaths in .* has to be a list of names/);
+    }
+  }
+});
+
+test('the reviewer sees the screenshots, and the pull request shows them', async (t) => {
+  const s = await setup(t, UI);
+  s.handOver({ 'page.html': '<p>hi</p>\n' }, { proof: { shots: SHOTS } });
+  s.claude(yes);
+  // Keeps what it can open at the places the prompt names, as they are gone after the review.
+  const fake = readFileSync(s.at('claude.mjs'), 'utf8').replace("prompt: readFileSync(0, 'utf8') }", 'prompt, seen }');
+  writeFileSync(s.at('claude.mjs'), fake.replace('\nwriteFileSync(', `
+const prompt = readFileSync(0, 'utf8');
+const names = prompt.match(/Screenshots of a run in a real browser are these files: (.*?)\\. Open/)[1].split(', ');
+const seen = names.map((name) => [name.split('/').at(-1), readFileSync(name, 'base64')]);
+writeFileSync(`));
+  const reviewed = await s.review();
+  assert.equal(reviewed.status, 0, reviewed.stderr);
+  const { seen } = JSON.parse(readFileSync(s.at('review-call.json'), 'utf8'));
+  assert.deepEqual(seen, Object.entries(SHOTS).map(([name, width]) => [name, fakePng(width).toString('base64')]));
+  const res = await s.publish();
+  assert.equal(res.status, 0, res.stderr);
+  const [pr] = s.hub.pulls;
+  assert.match(pr.body, /0 console errors, 0 responses with status 400 or above/);
+  const links = [...pr.body.matchAll(/https:\/\/github\.com\/o\/r\/blob\/([0-9a-f]{40})\/([a-z]+\.png)\?raw=true/g)];
+  assert.deepEqual(links.map((link) => link[2]), ['desktop.png', 'mobile.png']);
+  assert.equal(s.git('origin', 'ls-tree', '--name-only', links[0][1]), 'desktop.png\nmobile.png');
+  assert.match(s.git('origin', 'branch', '--list', 'loop-proof/*'), /loop-proof\//);
+  assert.equal(s.git('origin', 'ls-tree', '--name-only', s.branch).includes('.png'), false, 'screenshots are no part of the change');
+  s.hub.finish(s.branch, 'success');
+  await s.publish();
+  assert.doesNotMatch(s.hub.merges[0].commit_message, /\.png/);
+});
+
+test('a change outside the user interface needs no proof', async (t) => {
+  const s = await setup(t, UI);
+  await s.good({ 'app.txt': 'two\n' });
+  assert.doesNotMatch(s.hub.pulls[0].body, /browser/);
+  assert.equal(s.git('origin', 'branch', '--list', 'loop-proof/*'), '');
 });

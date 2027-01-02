@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
 import { ID, hasSecret } from './files.mjs';
 import { DIFF, baseRef, findForbidden, git, mustGit, mustNetworkGit, oneLine } from './proc.mjs';
+import { collectProof, proofProblem, shotNames } from './proof.mjs';
 
 const MAX_NOTE = 64 * 1024;
 export const MAX_BUNDLE =50 * 1024 * 1024;
@@ -15,6 +16,8 @@ export const OUTBOX_DEFAULTS = {
   // These names count in every folder.
   protectedPaths: ['.github', '.claude', 'AGENTS.md', 'CLAUDE.md'],
   testPattern: '(^|/)(tests?|testdata)/|_test\\.|\\.test\\.',
+  // Names or patterns of the files of the user interface. A change to one needs proof from a browser.
+  uiPaths: [],
 };
 
 // Never follows a link, which could point at a file only this program may read.
@@ -61,6 +64,7 @@ export function collect(config, file, dir) {
       forPerson,
       keepCommits: note.keepCommits === true,
       ...(checkSummary && { checkSummary }),
+      proof: collectProof(config.outbox, note.id, note.proof),
     },
     digest: createHash('sha256').update(createHash('sha256').update(raw).digest()).update(data).digest('hex'),
     bundle,
@@ -133,6 +137,21 @@ export function matchesPath(names, file) {
   return names.some((name) => new RegExp(pattern(name), 's').test(plain(file)));
 }
 
+export function checkUiPaths({ uiPaths }, path) {
+  if (!Array.isArray(uiPaths) || !uiPaths.every((name) => typeof name === 'string' && cleanName(name))) {
+    throw new Error(`uiPaths in ${path} has to be a list of names or patterns, for example ["web", "*.css"]`);
+  }
+}
+
+export const changesUi = (config, files) => files.some((file) => matchesPath(config.uiPaths, file));
+
+// Why a change to the user interface lacks proof from a browser, or an empty string. Only for a change that
+// inspect() has let through.
+export function uiProblem(config, note, sha) {
+  if (!config.uiPaths.length || !changesUi(config, changedFiles(config, meetingPoint(config, sha), sha))) return '';
+  return proofProblem(note.proof);
+}
+
 export const SKIPS_TESTS =/\[(skip ci|ci skip|no ci|skip actions|actions skip)\]|^skip-checks:/im;
 
 // Counts added and removed lines in a unified diff (matching loop-review's limit check).
@@ -168,8 +187,9 @@ export function inspect(config, note, sha) {
   if (removed.length) return `it removes tests (${removed.join(', ')})`;
   if (SKIPS_TESTS.test(`${note.title}\n${note.publicText}`)) return 'its text tells GitHub to skip the tests';
   const diff = mustGit(config.repo, [...DIFF, '--unified=0', start, sha, '--']);
-  if (hasSecret(`${diff}\n${note.title}\n${note.publicText}\n${note.forPerson ?? ''}`)) return 'it contains something that looks like a secret';
-  const found = findForbidden(config.forbidden, { diff, title: note.title, publicText: note.publicText, files: files('ACMT').join('\n') });
+  const shots = shotNames(note.proof);
+  if (hasSecret(`${diff}\n${note.title}\n${note.publicText}\n${note.forPerson ?? ''}\n${shots}`)) return 'it contains something that looks like a secret';
+  const found = findForbidden(config.forbidden, { diff, title: note.title, publicText: note.publicText, files: files('ACMT').join('\n'), shots });
   if (found) return `it contains internal notes (${found})`;
   return '';
 }
