@@ -3148,3 +3148,99 @@ test('a change outside the user interface needs no proof', async (t) => {
   assert.doesNotMatch(s.hub.pulls[0].body, /browser/);
   assert.equal(s.git('origin', 'branch', '--list', 'loop-proof/*'), '');
 });
+
+const GENERATED = { generatedPaths: ['*_templ.go'] };
+
+test('generatedPaths: generated lines do not count for a review, and the reviewer still sees them', async (t) => {
+  const s = await setup(t, GENERATED);
+  s.handOver({ 'big.txt': 'a\n'.repeat(1400), 'page_templ.go': 'generated line\n'.repeat(1600) });
+  s.claude(yes);
+  await s.review();
+  assert.equal(verdictOf(s).approve, true, verdictOf(s).text);
+  assert.match(promptOf(s), /\+generated line/);
+});
+
+test('generatedPaths: generated lines are left out whatever the git settings say about the names of files', async (t) => {
+  for (const [key, value] of [['diff.noprefix', 'true'], ['diff.mnemonicPrefix', 'true'], ['diff.srcPrefix', 'old/'], ['diff.dstPrefix', 'new/']]) {
+    const s = await setup(t, { ...GENERATED, maxDiffLines: 10 });
+    s.git('rev', 'config', key, value);
+    s.handOver({ 'app.txt': 'two\n', 'page_templ.go': 'b\n'.repeat(30) });
+    s.claude(yes);
+    await s.review();
+    assert.equal(verdictOf(s).approve, true, `${key}: ${verdictOf(s).text}`);
+  }
+});
+
+test('generatedPaths that can not be meant stop the reviewer at the start', async (t) => {
+  for (const generatedPaths of ['gen', [1], [''], ['/'], null]) {
+    const s = await setup(t, { generatedPaths });
+    const res = await s.review();
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /generatedPaths in .* has to be a list of names/);
+  }
+});
+
+test('generatedPaths: generated lines still count for the choice of the model', async (t) => {
+  for (const [count, model] of [[3, 'sonnet'], [30, 'opus']]) {
+    const s = await setup(t, { ...GENERATED, model: 'opus', smallModel: 'sonnet', smallDiffLines: 20 });
+    s.handOver({ 'app.txt': 'two\n', 'page_templ.go': 'b\n'.repeat(count) });
+    s.claude(yes);
+    await s.review();
+    const { args } = JSON.parse(readFileSync(s.at('review-call.json'), 'utf8'));
+    assert.equal(args[args.indexOf('--model') + 1], model);
+  }
+});
+
+test('generatedPaths: generated lines do not count for the grace lines of a fix', async (t) => {
+  const s = await setup(t, { ...GENERATED, maxDiffLines: 10, fixGraceLines: 10 });
+  s.handOver({ 'big.txt': 'a\n'.repeat(15), 'page_templ.go': 'b\n'.repeat(30) });
+  await s.review();
+  assert.match(verdictOf(s).text, /17 changed lines by hand and 32 generated\. The limit for one review is 10 by hand\./);
+  const fix = s.mail(['send', '--as', 'lead', '--to', 'relay', '--type', 'task', '--subject', 'Fix', '--re', s.id], 'Trim slightly.').id;
+  s.handOver({}, { note: fix });
+  s.claude(yes);
+  await s.review();
+  const second = JSON.parse(readFileSync(s.at('verdicts', `${fix}.json`), 'utf8'));
+  assert.equal(second.approve, true, second.text);
+});
+
+test('generatedPaths: too many lines by hand are still refused, and both numbers are named', async (t) => {
+  const s = await setup(t, GENERATED);
+  s.handOver({ 'big.txt': 'a\n'.repeat(1600), 'page_templ.go': 'b\n'.repeat(20) });
+  await s.review();
+  assert.equal(verdictOf(s).approve, false);
+  // The two lines that name a file count too, as they always have.
+  assert.match(verdictOf(s).text, /1602 changed lines by hand and 22 generated\. The limit for one review is 1500 by hand\./);
+});
+
+test('generatedPaths: without the setting every line counts', async (t) => {
+  const s = await setup(t);
+  s.handOver({ 'big.txt': 'a\n'.repeat(1400), 'page_templ.go': 'b\n'.repeat(1600) });
+  await s.review();
+  assert.match(verdictOf(s).text, /has 3004 changed lines\. The limit for one review is 1500\./);
+});
+
+test('generatedPaths: generated lines count for maxDiffKb, and the refusal names both numbers', async (t) => {
+  const s = await setup(t, { ...GENERATED, maxDiffKb: 1 });
+  s.handOver({ 'page_templ.go': 'generated line\n'.repeat(100) });
+  await s.review();
+  assert.equal(verdictOf(s).approve, false);
+  assert.match(verdictOf(s).text, /KB\. The limit for one review is 1 KB\. .*0 changed lines by hand and 102 generated/);
+});
+
+test('generatedPaths: a secret in a generated file still stops the change', async (t) => {
+  const s = await setup(t, GENERATED);
+  s.handOver({ 'page_templ.go': `const token = "${'ghp_' + 'a1B2'.repeat(9)}"\n` });
+  await s.review();
+  assert.equal(verdictOf(s).approve, false);
+  assert.match(verdictOf(s).text, /secret/);
+});
+
+test('generatedPaths: a commit counted one by one leaves out its generated lines too', async (t) => {
+  const s = await setup(t, { ...GENERATED, maxDiffLines: 20 }, KEEP);
+  s.hub.repo = { ...ALLOWED };
+  othersCommit(s, { file: 'page_templ.go', text: 'x\n'.repeat(30) });
+  const res = await s.good({ 'release.txt': '1.0\n' });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.hub.pulls.length, 1);
+});

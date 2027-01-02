@@ -2339,3 +2339,49 @@ test('the branches with screenshots are not fetched', (t) => {
   assert.match(fetched, /origin\/other/);
   assert.doesNotMatch(fetched, /loop-proof/);
 });
+
+test('generatedPaths: generated lines do not count for the limit of changed lines', (t) => {
+  const s = setup(t, [
+    { write: { 'new.txt': 'line\n'.repeat(1400), 'page_templ.go': 'line\n'.repeat(1600) }, out: done('Add a page') },
+  ], { generatedPaths: ['*_templ.go'] });
+  const { id: task } = s.send();
+  const res = s.run();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(s.calls().length, 1);
+  assert.equal(noteOf(s, task).title, 'Add a page');
+});
+
+test('generatedPaths: generated lines are left out whatever the git settings say about the names of files', (t) => {
+  for (const [key, value] of [['diff.noprefix', 'true'], ['diff.mnemonicPrefix', 'true'], ['diff.srcPrefix', 'old/'], ['diff.dstPrefix', 'new/']]) {
+    const s = setup(t, [
+      { write: { 'new.txt': 'line\n', 'page_templ.go': 'line\n'.repeat(30) }, out: done('Add a page') },
+    ], { generatedPaths: ['*_templ.go'], maxDiffLines: 10 });
+    s.git(join(s.dir, 'repo'), 'config', key, value);
+    const { id: task } = s.send();
+    const res = s.run();
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(s.calls().length, 1, key);
+    assert.equal(noteOf(s, task).title, 'Add a page');
+  }
+});
+
+test('generatedPaths: too many lines by hand still stop, and both numbers are named', (t) => {
+  const s = setup(t, [
+    { write: { 'new.txt': 'line\n'.repeat(1600), 'page_templ.go': 'line\n'.repeat(20) }, out: done('Too big') },
+    { write: { 'new.txt': 'line\n' }, out: done('Trimmed') },
+  ], { generatedPaths: ['*_templ.go'] });
+  const { id: task } = s.send();
+  const res = s.run();
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(s.calls()[1].prompt, /1602 changed lines by hand and 22 generated, above the limit of 1500 by hand/);
+  assert.equal(noteOf(s, task).title, 'Trimmed');
+});
+
+test('generatedPaths that can not be meant stop the start with a clear message', (t) => {
+  for (const generatedPaths of ['gen', [1], [''], ['/'], null]) {
+    const s = setup(t, [], { generatedPaths });
+    const res = s.run();
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /generatedPaths in .* has to be a list of names/);
+  }
+});

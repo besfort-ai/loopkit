@@ -20,7 +20,7 @@ import { isDiskFull, lowDisk, wrote } from './lib/disk.mjs';
 import { ID, hasSecret, writeAtomic } from './lib/files.mjs';
 import { asksToKeepCommits } from './lib/keep-commits.mjs';
 import { branchCleaner } from './lib/old-branches.mjs';
-import { changedLineCount, changesUi, checkUiPaths, linesBetween } from './lib/outbox.mjs';
+import { changesUi, checkGeneratedPaths, checkUiPaths, countLines, linesBetween } from './lib/outbox.mjs';
 import { DIFF, Unavailable, baseRef, cleanEnv, fence, findForbidden, fitReport, git, loadConfig, mail, mustGit, mustNetworkGit, networkGit, oneLine, run, signoffArgs, sleep, stopOnSignal } from './lib/proc.mjs';
 import { proofNote, proofProblem, readProof, shotNames } from './lib/proof.mjs';
 import { MAX_PUBLIC_TEXT, textProblem } from './lib/public-text.mjs';
@@ -57,6 +57,8 @@ const DEFAULTS = {
   minFreeGb: 2,
   signoff: false,
   uiPaths: [],
+  // Names or patterns of generated files. Their lines don't count for maxDiffLines and fixGraceLines.
+  generatedPaths: [],
 };
 const REQUIRED = ['agent', 'mail', 'repo', 'work', 'outbox', 'reportTo'];
 // The note in the outbox holds 64 KB at most.
@@ -263,9 +265,12 @@ async function runChecks(config, tree, thread, state, result, round = 1) {
   // Reject oversized diffs before handing over to outbox, so the builder trims within its own attempt.
   if (!unchanged && config.maxDiffLines > 0) {
     const limit = config.maxDiffLines + (round > 1 ? config.fixGraceLines : 0);
-    const lines = changedLineCount(added);
-    if (lines > limit) {
-      return `The change has ${lines} changed lines, above the limit of ${limit}. Trim or split it into a smaller change before handing it over.`;
+    const { byHand, generated } = countLines(config, added);
+    if (byHand > limit) {
+      const size = config.generatedPaths.length
+        ? `${byHand} changed lines by hand and ${generated} generated, above the limit of ${limit} by hand`
+        : `${byHand} changed lines, above the limit of ${limit}`;
+      return `The change has ${size}. Trim or split it into a smaller change before handing it over.`;
     }
   }
   return '';
@@ -717,6 +722,7 @@ async function main() {
   checkMinutes(config);
   config.checks = parseChecks(config.checks);
   checkUiPaths(config, resolve(values.config));
+  checkGeneratedPaths(config, resolve(values.config));
   if (typeof config.signoff !== 'boolean') throw new Error('signoff must be true or false');
   const days = config.keepBranchesDays;
   if (days !== undefined && !(Number.isInteger(days) && days > 0)) throw new Error('keepBranchesDays must be a whole number above 0, for example 30');
