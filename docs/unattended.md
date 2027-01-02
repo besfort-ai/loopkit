@@ -166,6 +166,23 @@ The token of `loop-publish` and the rules for branches have to allow it to creat
 
 The proof comes from code that runs on the branch. A script in the repository can be changed by the change it tests, so the reviewer is the one to notice that. A script outside of it can't.
 
+### Modern Web Guidance
+
+With [`uiPaths`](#proof-from-a-browser), `loop-run` and `loop-review` also point the agents to Chrome's [Modern Web Guidance](https://developer.chrome.com/docs/modern-web-guidance): semantic HTML, accessibility, `popover` and `dialog`, modern CSS, no legacy hacks, and nothing that makes the Core Web Vitals worse.
+
+- The builder is told so in such a repository, and to use the `modern-web-guidance` skill if it has it.
+- The reviewer gets the same points for a change to a file in `uiPaths`, and is told to refuse a clear breach in what the change adds or changes. It loads no skills or plugins, so it needs no installation.
+
+Install the skill for each builder, as its OS user and with the same `HOME` and `CLAUDE_CONFIG_DIR` as its `loop-run`:
+
+```sh
+claude plugin marketplace add GoogleChrome/modern-web-guidance
+claude plugin install modern-web-guidance@googlechrome
+claude plugin list
+```
+
+For other coding agents there are `npx modern-web-guidance@latest install` and `npx skills add GoogleChrome/modern-web-guidance`. This is third-party code that runs with the rights of the builder and is not part of loopkit. Look in [its repository](https://github.com/GoogleChrome/modern-web-guidance) for what it downloads and sends while it runs. Without the skill, the builder still gets the points above.
+
 ### Sign-off
 
 Some repositories ask for a `Signed-off-by` line on every commit. Set `"signoff": true` in the settings of `loop-run`, and it adds the line to every commit it makes on the branch of a task:
