@@ -15,7 +15,7 @@ import { askClaude } from './lib/claude.mjs';
 import { LIMIT_SUBJECT, dayBudget, limitMessage } from './lib/day-budget.mjs';
 import { hasSecret, writeAtomic } from './lib/files.mjs';
 import { inspectCommits, newCommits, newMerges, readCommit } from './lib/keep-commits.mjs';
-import { OUTBOX_DEFAULTS, changedFiles, changedLineCount, changesUi, checkGeneratedPaths, checkUiPaths, collect, countLines, inspect, linesBetween, meetingPoint, readRegular, uiProblem, unpack } from './lib/outbox.mjs';
+import { OUTBOX_DEFAULTS, changedFiles, changedLineCount, changesUi, checkGeneratedPaths, checkUiPaths, collect, countLines, forThread, inspect, linesBetween, meetingPoint, readRegular, uiProblem, unpack } from './lib/outbox.mjs';
 import { DIFF, baseRef, fence, findForbidden, git, loadConfig, mail, mustGit, sleep, stopOnSignal } from './lib/proc.mjs';
 import { textProblem } from './lib/public-text.mjs';
 import { ownTurns, writeCard } from './lib/team.mjs';
@@ -190,7 +190,7 @@ async function review(config, day, note, bundle, isPrivate, turn, took) {
   const main = mustGit(config.repo, ['rev-parse', '--verify', baseRef(config)]);
   const problem = inspect(config, note, sha);
   // The text first costs nothing: a review of a text that can't be published would be paid for twice.
-  const unfit = problem || (note.keepCommits && inspectCommits(config, sha)) || uiProblem(config, note, sha) || textProblem(note);
+  const unfit = problem || (note.keepCommits && inspectCommits(forThread(config, note.thread), sha)) || uiProblem(config, note, sha) || textProblem(note);
   if (unfit) return { approve: false, text: `The change can't be published because ${unfit}.` };
   const start = meetingPoint(config, sha);
   const diff = mustGit(config.repo, [...DIFF, start, sha, '--']);
@@ -354,7 +354,7 @@ async function pass(config, day, seen, tries, show) {
 async function main() {
   const { values } = parseArgs({ options: { config: { type: 'string' }, once: { type: 'boolean' } } });
   if (!values.config) throw new Error('usage: loop-review --config loop.review.json [--once]');
-  const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['outbox', 'verdicts', 'repo', 'work', 'mail', 'visibilityFile'] });
+  const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['outbox', 'verdicts', 'repo', 'work', 'mail', 'visibilityFile', 'openDir'] });
   checkUiPaths(config, resolve(values.config));
   checkGeneratedPaths(config, resolve(values.config));
   mkdirSync(config.work, { recursive: true });

@@ -1,6 +1,6 @@
 // Takes finished work out of the outbox of loop-run. The builder can change its outbox at any time,
 // so the reviewer and the publisher each work on their own copy and compare its digest.
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
 import { ID, hasSecret } from './files.mjs';
@@ -15,6 +15,9 @@ export const OUTBOX_DEFAULTS = {
   forbidden: [],
   // These names count in every folder.
   protectedPaths: ['.github', '.claude', 'AGENTS.md', 'CLAUDE.md'],
+  // A file in "openDir" that is named after a thread lets that thread change "openPaths", protected or not.
+  openDir: 'opened',
+  openPaths: ['.github/workflows'],
   testPattern: '(^|/)(tests?|testdata)/|_test\\.|\\.test\\.',
   // Names or patterns of the files of the user interface. A change to one needs proof from a browser.
   uiPaths: [],
@@ -167,7 +170,27 @@ export function updatedCommit(config, review, sha) {
 
 // Some file systems treat other spellings of a name as the same file.
 const plain = (path) => `/${path.replace(/\/$/, '')}/`.normalize('NFKC').toLowerCase();
-export const isProtected =(config, file) => config.protectedPaths.some((name) => plain(file).includes(plain(name)));
+export function isProtected(config, file) {
+  const name = plain(file);
+  // Opening a folder lifts only the protection of that folder and of the folders around it.
+  const open = (config.opened ?? []).map(plain).find((path) => name.startsWith(path));
+  return config.protectedPaths.some((part) => name.includes(plain(part)) && !open?.includes(plain(part)));
+}
+
+// The settings for one thread. Only root and the owner of the settings may open paths, with a folder and a file
+// that nobody else can write. Anything else opens nothing.
+export function forThread(config, thread) {
+  const trusted = (path, isKind) => {
+    try {
+      const stat = lstatSync(path);
+      return isKind(stat) && (stat.uid === 0 || stat.uid === config.settingsOwner) && !(stat.mode & 0o022);
+    } catch {
+      return false;
+    }
+  };
+  const isOpen = config.openDir && ID.test(thread) && trusted(config.openDir, (stat) => stat.isDirectory()) && trusted(join(config.openDir, thread), (stat) => stat.isFile());
+  return isOpen ? { ...config, opened: config.openPaths } : config;
+}
 
 // Whether one of these names or patterns fits. They count in every folder. * stands for any text within one name
 // and ** for any folders. A slash or "./" in front changes nothing, so that such a name can't miss without a word.
@@ -236,7 +259,8 @@ export function inspect(config, note, sha) {
   const start = meetingPoint(config, sha);
   if (!start) return 'its history does not start from one point of the main branch';
   const files = (filter) => mustGit(config.repo, [...DIFF, '--name-only', '--no-renames', '-z', `--diff-filter=${filter}`, start, sha, '--']).split('\0').filter(Boolean);
-  const touched = files('ACDMT').filter((file) => isProtected(config, file));
+  const allowed = forThread(config, note.thread);
+  const touched = files('ACDMT').filter((file) => isProtected(allowed, file));
   if (touched.length) return `it changes protected files (${touched.join(', ')}), which only a person may do`;
   // ":<old mode> <new mode> <old id> <new id> <status>", then the path
   const entries = mustGit(config.repo, [...DIFF, '--raw', '--no-renames', '-z', start, sha, '--']).split('\0');

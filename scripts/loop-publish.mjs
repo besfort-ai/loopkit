@@ -18,7 +18,7 @@ import { beat } from './lib/beat.mjs';
 import { hasSecret, writeAtomic } from './lib/files.mjs';
 import { github } from './lib/github.mjs';
 import { asksToKeepCommits, inspectCommits, mergeCommitProblem, mergedProblem } from './lib/keep-commits.mjs';
-import { OUTBOX_DEFAULTS, changedFiles, changesUi, checkUiPaths, cleanName, collect, fetchBase, inspect, isOutdated, mainChanged, matchesPath, meetingPoint, readRegular, uiProblem, unpack, updatedCommit } from './lib/outbox.mjs';
+import { OUTBOX_DEFAULTS, changedFiles, changesUi, checkUiPaths, cleanName, collect, fetchBase, forThread, inspect, isOutdated, mainChanged, matchesPath, meetingPoint, readRegular, uiProblem, unpack, updatedCommit } from './lib/outbox.mjs';
 import { baseRef, fitReport, git, loadConfig, mail, mustGit, mustNetworkGit, oneLine, sleep, stopOnSignal, tail } from './lib/proc.mjs';
 import { findWorkNotes, textProblem } from './lib/public-text.mjs';
 import { readTeam, teamPath, teamRound } from './lib/team.mjs';
@@ -185,7 +185,7 @@ async function publish(config, gh, file, from, { again, waiting, round }) {
     if (round && !round.hasThread(note, from.agent)) return '';
     const { builder, keepCommits } = readTask(config, note);
     const work = await unpack(config, note, bundle);
-    const problem = inspect(config, note, work) || (keepCommits && inspectCommits(config, work));
+    const problem = inspect(config, note, work) || (keepCommits && inspectCommits(forThread(config, note.thread), work));
     if (problem) {
       tell(config, config.reportTo, 'result', note.id, `Not published: ${note.title}`, `The change stays on this machine because ${problem}.`, 'needs-person');
       return 'refused';
@@ -657,7 +657,7 @@ async function pass(config, gh) {
 async function main() {
   const { values } = parseArgs({ options: { config: { type: 'string' }, once: { type: 'boolean' } } });
   if (!values.config) throw new Error('usage: loop-publish --config loop.publish.json [--once]');
-  const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['mail', 'outbox', 'verdicts', 'repo', 'state', 'tokenFile', 'reviewerTokenFile', 'visibilityFile'] });
+  const config = loadConfig(resolve(values.config), { defaults: DEFAULTS, required: REQUIRED, paths: ['mail', 'outbox', 'verdicts', 'repo', 'state', 'tokenFile', 'reviewerTokenFile', 'visibilityFile', 'openDir'] });
   if (!config.builder && !config.builders) throw new Error(`${resolve(values.config)} lacks builder`);
   checkUiPaths(config, resolve(values.config));
   readTeam(config, resolve(values.config));
