@@ -17,7 +17,7 @@ export const OUTBOX_DEFAULTS = {
   protectedPaths: ['.github', '.claude', 'AGENTS.md', 'CLAUDE.md'],
   // A file in "openDir" that is named after a thread lets that thread change "openPaths", protected or not.
   openDir: 'opened',
-  openPaths: ['.github/workflows'],
+  openPaths: ['.github/workflows', 'decisions', 'memory', 'plan', 'legal'],
   testPattern: '(^|/)(tests?|testdata)/|_test\\.|\\.test\\.',
   // Names or patterns of the files of the user interface. A change to one needs proof from a browser.
   uiPaths: [],
